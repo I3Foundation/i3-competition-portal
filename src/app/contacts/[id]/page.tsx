@@ -1,6 +1,12 @@
 import Link from 'next/link';
 import { notFound, redirect } from 'next/navigation';
+import type { Document } from 'mongodb';
 import { withUser } from '@/lib/db';
+import { table } from '@/lib/authz';
+import { isValidationError } from '@/lib/schema';
+import { isSuppressed } from '@/lib/system';
+import { innerJoin, leftJoin } from '@/lib/queries';
+import { toChar } from '@/lib/tz';
 import { currentUser } from '@/lib/session';
 
 export const dynamic = 'force-dynamic';
@@ -33,38 +39,41 @@ export default async function ContactPage({
   const { msg, err } = await searchParams;
 
   const data = await withUser(user.id, async (c) => {
-    // Returns nothing if RLS says this contact is not visible to the caller.
-    const contact = (await c.query<Contact>(
-      `select ct.id, ct.full_name, ct.email::text as email, ct.phone, ct.role_title,
-              ct.kind::text as kind, ct.notes, ct.unsubscribe_token,
-              o.name::text as school, o.kind::text as org_kind,
-              app.is_suppressed(ct.id,'email') as suppressed
-         from contacts ct
-         join organizations o on o.id = ct.organization_id
-        where ct.id = $1`, [id])).rows[0];
-    if (!contact) return null;
+    // Returns nothing if the contacts policy hides this contact from the caller.
+    const [ct] = await table(c, 'contacts').aggregate<Document>([
+      { $match: { _id: id } }, ...innerJoin('organizations', 'organization_id', 'o'),
+    ]);
+    if (!ct) return null;
+    const contact: Contact = {
+      id: ct._id, full_name: ct.full_name ?? null, email: ct.email ?? null, phone: ct.phone ?? null,
+      role_title: ct.role_title ?? null, kind: ct.kind, notes: ct.notes ?? null,
+      unsubscribe_token: ct.unsubscribe_token, school: ct.o.name, org_kind: ct.o.kind,
+      suppressed: await isSuppressed(c, ct._id),
+    };
 
     return {
       contact,
-      sups: (await c.query<Sup>(
-        `select s.id, s.reason::text as reason, s.channel::text as channel, s.blocks,
-                s.comment, s.source,
-                to_char(s.created_at,'YYYY-MM-DD HH24:MI') as created_at,
-                p.full_name as created_by_name,
-                to_char(s.lifted_at,'YYYY-MM-DD HH24:MI') as lifted_at,
-                lp.full_name as lifted_by_name
-           from suppressions s
-           left join profiles p  on p.id  = s.created_by
-           left join profiles lp on lp.id = s.lifted_by
-          where s.contact_id = $1
-          order by s.created_at desc`, [id])).rows,
-      events: (await c.query<Event>(
-        `select e.id::text as id, e.kind, e.detail, p.full_name as actor,
-                to_char(e.created_at,'YYYY-MM-DD HH24:MI') as created_at
-           from contact_events e
-           left join profiles p on p.id = e.actor_id
-          where e.contact_id = $1
-          order by e.created_at desc, e.id desc`, [id])).rows,
+      sups: (await table(c, 'suppressions').aggregate<Document>([
+        { $match: { contact_id: id } },
+        ...leftJoin('profiles', 'created_by', 'p'),
+        ...leftJoin('profiles', 'lifted_by', 'lp'),
+        { $sort: { created_at: -1 } },
+      ])).map((x): Sup => ({
+        id: x._id, reason: x.reason, channel: x.channel, blocks: x.blocks,
+        comment: x.comment ?? null, source: x.source ?? null,
+        created_at: toChar(x.created_at, 'YYYY-MM-DD HH24:MI')!,
+        created_by_name: x.p?.full_name ?? null,
+        lifted_at: toChar(x.lifted_at, 'YYYY-MM-DD HH24:MI'),
+        lifted_by_name: x.lp?.full_name ?? null,
+      })),
+      events: (await table(c, 'contact_events').aggregate<Document>([
+        { $match: { contact_id: id } },
+        ...leftJoin('profiles', 'actor_id', 'p'),
+        { $sort: { created_at: -1, _id: -1 } },
+      ])).map((e): Event => ({
+        id: e._id, kind: e.kind, detail: e.detail, actor: e.p?.full_name ?? null,
+        created_at: toChar(e.created_at, 'YYYY-MM-DD HH24:MI')!,
+      })),
     };
   });
   if (!data) notFound();
@@ -78,20 +87,17 @@ export default async function ContactPage({
     const contactId = String(formData.get('contact_id'));
     try {
       await withUser(u.id, (c) =>
-        c.query(`update suppressions set lifted_at=now(), lifted_by=$2 where id=$1`,
-          [supId, u.id]));
+        table(c, 'suppressions').update({ _id: supId }, { $set: { lifted_at: new Date(), lifted_by: u.id } }));
     } catch (e: unknown) {
-      // 23514 = unsubscribe_is_final. An opt-out is the recipient's call.
-      const code = (e as { code?: string }).code;
+      // Validation failure = unsubscribe_is_final. An opt-out is the recipient's call.
       redirect(`/contacts/${contactId}?err=` + encodeURIComponent(
-        code === '23514'
+        isValidationError(e)
           ? 'An unsubscribe cannot be lifted. Only the recipient can ask to be re-added.'
           : 'Could not lift that suppression.'));
     }
-    await withUser(u.id, (c) =>
-      c.query(`insert into contact_events (contact_id, kind, actor_id, detail)
-               values ($1,'lifted',$2,$3)`,
-        [contactId, u.id, JSON.stringify({ suppression_id: supId })]));
+    await withUser(u.id, (c) => table(c, 'contact_events').insert({
+      contact_id: contactId, kind: 'lifted', actor_id: u.id, detail: { suppression_id: supId },
+    }));
     redirect(`/contacts/${contactId}?msg=` + encodeURIComponent('Suppression lifted.'));
   }
 

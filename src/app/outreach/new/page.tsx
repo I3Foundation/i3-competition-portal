@@ -1,5 +1,9 @@
 import { redirect } from 'next/navigation';
+import type { Document } from 'mongodb';
 import { withUser } from '@/lib/db';
+import { table } from '@/lib/authz';
+import { activeSeasonId, isSuppressed, sendsLastDay } from '@/lib/system';
+import { innerJoin } from '@/lib/queries';
 import { currentUser } from '@/lib/session';
 import { sendOutreach, recordExternalSend, SEND_CAP_PER_DAY } from '@/lib/outreach';
 import { renderTemplate, transportName } from '@/lib/mail';
@@ -22,23 +26,21 @@ export default async function Compose(
   if (!contact) redirect('/businesses');
 
   const data = await withUser(user.id, async (c) => {
-    const target = (await c.query<Target>(
-      `select ct.id, o.name::text as name, ct.email::text as email,
-              ct.full_name as owner_name, o.kind::text as org_kind,
-              ct.unsubscribe_token,
-              app.is_suppressed(ct.id,'email') as suppressed
-         from contacts ct join organizations o on o.id = ct.organization_id
-        where ct.id = $1`, [contact])).rows[0];
-    if (!target) return null;
+    const [ct] = await table(c, 'contacts').aggregate<Document>([
+      { $match: { _id: contact } }, ...innerJoin('organizations', 'organization_id', 'o'),
+    ]);
+    if (!ct) return null;
+    const target: Target = {
+      id: ct._id, name: ct.o.name, email: ct.email ?? null, owner_name: ct.full_name ?? null,
+      org_kind: ct.o.kind, unsubscribe_token: ct.unsubscribe_token,
+      suppressed: await isSuppressed(c, ct._id),
+    };
     return {
       target,
-      templates: (await c.query<Tmpl>(
-        `select id, name, subject, body_text from email_templates
-          where kind = (select kind from contacts where id=$1)
-            and season_id = (select id from seasons where is_active)
-          order by name`, [contact])).rows,
-      used: Number((await c.query<{ n: number }>(
-        'select app.sends_last_day($1,$2) as n', [user.team_id, user.id])).rows[0].n),
+      templates: (await table(c, 'email_templates').find(
+        { kind: ct.kind, season_id: await activeSeasonId(c) }, { sort: { name: 1 } }))
+        .map((t): Tmpl => ({ id: t._id, name: t.name, subject: t.subject, body_text: t.body_text })),
+      used: await sendsLastDay(c, user.team_id, user.id),
     };
   });
   if (!data) redirect('/businesses');

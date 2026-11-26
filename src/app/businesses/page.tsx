@@ -1,6 +1,13 @@
 import Link from 'next/link';
 import { redirect } from 'next/navigation';
+import type { Document } from 'mongodb';
 import { withUser } from '@/lib/db';
+import { table } from '@/lib/authz';
+import { isDuplicate } from '@/lib/schema';
+import { activeSeasonId } from '@/lib/system';
+import { leftJoin } from '@/lib/queries';
+import { similarity } from '@/lib/similarity';
+import { toChar } from '@/lib/tz';
 import { currentUser } from '@/lib/session';
 
 export const dynamic = 'force-dynamic';
@@ -20,32 +27,42 @@ export default async function Businesses(
   if (!user) redirect('/login');
   const { msg, err } = await searchParams;
 
-  const rows = await withUser(user.id, async (c) =>
-    (await c.query<Row>(
-      `select o.id, o.name::text as name, ct.full_name as owner_name,
-              ct.email::text as email, ct.phone, o.category, o.address,
-              c.team_id as claim_team_id, t.name as claim_team_name,
-              to_char(c.claimed_at,'Mon DD') as claimed_on,
-              (select ot.id from outreach_threads ot
-                where ot.contact_id = ct.id limit 1) as thread_id,
-              ct.id as contact_id,
-              -- Soft duplicate detection. Exact email duplicates are blocked by
-              -- the database; near-identical names only get flagged, because
-              -- two genuinely different shops can share a name.
-              (select string_agg(o2.name::text, ', ') from organizations o2
-                where o2.id <> o.id and o2.season_id = o.season_id
-                  and o2.kind = 'business'
-                  and similarity(o2.name::text, o.name::text) > 0.45) as similar_to
-         from organizations o
-         left join contacts ct
-           on ct.organization_id = o.id and ct.kind = 'business_owner'
-         left join claims c on c.organization_id = o.id and c.status = 'active'
-         left join teams t on t.id = c.team_id
-        where o.kind = 'business'
-          and o.season_id = (select id from seasons where is_active)
-        order by o.name`,
-    )).rows,
-  );
+  const rows = await withUser(user.id, async (c) => {
+    const found = await table(c, 'organizations').aggregate<Document>([
+      { $match: { kind: 'business', season_id: await activeSeasonId(c) } },
+      { $lookup: {
+        from: 'contacts', localField: '_id', foreignField: 'organization_id', as: 'ct',
+        pipeline: [{ $match: { kind: 'business_owner' } }],
+      } },
+      { $unwind: { path: '$ct', preserveNullAndEmptyArrays: true } },
+      { $lookup: {
+        from: 'claims', localField: '_id', foreignField: 'organization_id', as: 'cl',
+        pipeline: [{ $match: { status: 'active' } }],
+      } },
+      { $unwind: { path: '$cl', preserveNullAndEmptyArrays: true } },
+      ...leftJoin('teams', 'cl.team_id', 't'),
+      { $lookup: {
+        from: 'outreach_threads', localField: 'ct._id', foreignField: 'contact_id', as: 'th',
+        pipeline: [{ $limit: 1 }],
+      } },
+      { $sort: { name: 1 } },
+    ]);
+    return found.map((o): Row => ({
+      id: o._id, name: o.name, owner_name: o.ct?.full_name ?? null,
+      email: o.ct?.email ?? null, phone: o.ct?.phone ?? null,
+      category: o.category ?? null, address: o.address ?? null,
+      claim_team_id: o.cl?.team_id ?? null, claim_team_name: o.t?.name ?? null,
+      claimed_on: toChar(o.cl?.claimed_at, 'Mon DD'),
+      thread_id: o.ct ? (o.th[0]?._id ?? null) : null,
+      contact_id: o.ct?._id ?? null,
+      // Soft duplicate detection. Exact email duplicates are blocked by the
+      // database; near-identical names only get flagged, because two
+      // genuinely different shops can share a name.
+      similar_to: found
+        .filter((o2) => o2._id !== o._id && similarity(o2.name, o.name) > 0.45)
+        .map((o2) => o2.name).filter((n, i, all) => all.indexOf(n) === i).join(', ') || null,
+    }));
+  });
 
   async function claim(formData: FormData) {
     'use server';
@@ -54,13 +71,11 @@ export default async function Businesses(
     const businessId = String(formData.get('id'));
     try {
       await withUser(u.id, (c) =>
-        c.query(`insert into claims (organization_id, team_id, claimed_by) values ($1,$2,$3)`,
-          [businessId, u.team_id, u.id]));
+        table(c, 'claims').insert({ organization_id: businessId, team_id: u.team_id, claimed_by: u.id }));
     } catch (e: unknown) {
-      // 23505 = the partial unique index fired: someone claimed it first.
-      const code = (e as { code?: string }).code;
+      // Duplicate key: the partial unique index fired, someone claimed it first.
       redirect('/businesses?err=' + encodeURIComponent(
-        code === '23505'
+        isDuplicate(e)
           ? 'Another team claimed that business first. The registry has refreshed.'
           : 'Could not claim that business.'));
     }
@@ -72,8 +87,8 @@ export default async function Businesses(
     const u = await currentUser();
     if (!u) redirect('/login');
     await withUser(u.id, (c) =>
-      c.query(`update claims set status='released', released_at=now()
-                where organization_id=$1 and status='active'`, [String(formData.get('id'))]));
+      table(c, 'claims').update({ organization_id: String(formData.get('id')), status: 'active' },
+        { $set: { status: 'released', released_at: new Date() } }));
     redirect('/businesses?msg=' + encodeURIComponent('Released back to the pool.'));
   }
 
@@ -89,22 +104,18 @@ export default async function Businesses(
     if (!name) redirect('/businesses?err=' + encodeURIComponent('Name is required.'));
     try {
       await withUser(u.id, async (c) => {
-        const { rows } = await c.query<{ id: string }>(
-          `insert into organizations (season_id, kind, name, category, address, added_by)
-           values ((select id from seasons where is_active),'business',$1,$2,$3,$4)
-           returning id`,
-          [name, get('category'), get('address'), u.id]);
-        await c.query(
-          `insert into contacts (organization_id, season_id, kind, full_name, email,
-                                 phone, role_title, added_by)
-           values ($1,(select id from seasons where is_active),'business_owner',
-                   $2,$3,$4,'Owner',$5)`,
-          [rows[0].id, get('owner_name'), get('email'), get('phone'), u.id]);
+        const org = await table(c, 'organizations').insert({
+          season_id: await activeSeasonId(c), kind: 'business', name,
+          category: get('category'), address: get('address'), added_by: u.id,
+        });
+        await table(c, 'contacts').insert({
+          organization_id: org._id, kind: 'business_owner', full_name: get('owner_name'),
+          email: get('email'), phone: get('phone'), role_title: 'Owner', added_by: u.id,
+        });
       });
     } catch (e: unknown) {
-      const code = (e as { code?: string }).code;
       redirect('/businesses?err=' + encodeURIComponent(
-        code === '23505'
+        isDuplicate(e)
           ? 'That business name or email is already in the registry.'
           : 'Could not add that business.'));
     }

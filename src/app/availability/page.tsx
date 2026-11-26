@@ -1,5 +1,8 @@
 import { redirect } from 'next/navigation';
 import { withUser } from '@/lib/db';
+import { table } from '@/lib/authz';
+import { activeSeasonId, generateSlots } from '@/lib/system';
+import { dateIn } from '@/lib/tz';
 import { currentUser } from '@/lib/session';
 
 export const dynamic = 'force-dynamic';
@@ -18,22 +21,16 @@ export default async function Availability(
   const { msg, err } = await searchParams;
 
   const data = await withUser(user.id, async (c) => ({
-    profile: (await c.query<{ meeting_link: string | null; timezone: string }>(
-      'select meeting_link, timezone from mentor_profiles where profile_id=$1',
-      [user.id])).rows[0],
-    rules: (await c.query<Rule>(
-      `select id, weekday, to_char(start_time,'HH24:MI') as start_time,
-              to_char(end_time,'HH24:MI') as end_time, slot_minutes
-         from availability_rules where mentor_id=$1 order by weekday, start_time`,
-      [user.id])).rows,
-    excs: (await c.query<Exc>(
-      `select id, to_char(on_date,'YYYY-MM-DD') as on_date
-         from availability_exceptions
-        where mentor_id=$1 and is_blocked and on_date >= current_date
-        order by on_date`, [user.id])).rows,
-    open: Number((await c.query(
-      `select count(*) n from slots
-        where mentor_id=$1 and status='open' and starts_at > now()`, [user.id])).rows[0].n),
+    profile: await table<{ _id: string; meeting_link: string | null; timezone: string }>(c, 'mentor_profiles')
+      .findOne({ _id: user.id }),
+    rules: (await table(c, 'availability_rules').find(
+      { mentor_id: user.id }, { sort: { weekday: 1, start_time: 1 } }))
+      .map((r): Rule => ({ id: r._id, weekday: r.weekday, start_time: r.start_time,
+                           end_time: r.end_time, slot_minutes: r.slot_minutes })),
+    excs: (await table(c, 'availability_exceptions').find(
+      { mentor_id: user.id, is_blocked: true, on_date: { $gte: new Date().toISOString().slice(0, 10) } },
+      { sort: { on_date: 1 } })).map((e): Exc => ({ id: e._id, on_date: e.on_date })),
+    open: await table(c, 'slots').count({ mentor_id: user.id, status: 'open', starts_at: { $gt: new Date() } }),
   }));
 
   async function addRule(formData: FormData) {
@@ -45,10 +42,10 @@ export default async function Availability(
     if (end <= start) {
       redirect('/availability?err=' + encodeURIComponent('End time must be after start time.'));
     }
-    await withUser(u.id, (c) => c.query(
-      `insert into availability_rules (mentor_id, season_id, weekday, start_time, end_time, slot_minutes)
-       values ($1,(select id from seasons where is_active),$2,$3,$4,$5)`,
-      [u.id, Number(formData.get('weekday')), start, end, Number(formData.get('slot_minutes'))]));
+    await withUser(u.id, async (c) => table(c, 'availability_rules').insert({
+      mentor_id: u.id, season_id: await activeSeasonId(c), weekday: Number(formData.get('weekday')),
+      start_time: start, end_time: end, slot_minutes: Number(formData.get('slot_minutes')),
+    }));
     redirect('/availability?msg=' + encodeURIComponent('Added. Generate slots to publish it.'));
   }
 
@@ -57,7 +54,7 @@ export default async function Availability(
     const u = await currentUser();
     if (!u) redirect('/login');
     await withUser(u.id, (c) =>
-      c.query('delete from availability_rules where id=$1', [String(formData.get('id'))]));
+      table(c, 'availability_rules').remove({ _id: String(formData.get('id')) }));
     redirect('/availability?msg=' + encodeURIComponent(
       'Rule removed. Already-published slots stay until you delete them.'));
   }
@@ -68,17 +65,15 @@ export default async function Availability(
     if (!u) redirect('/login');
     const date = String(formData.get('on_date'));
     await withUser(u.id, async (c) => {
-      await c.query(
-        `insert into availability_exceptions (mentor_id, on_date, is_blocked) values ($1,$2,true)`,
-        [u.id, date]);
+      await table(c, 'availability_exceptions').insert({ mentor_id: u.id, on_date: date, is_blocked: true });
       // Pull any unbooked slots on that date. Booked ones are left alone --
       // cancelling on a team silently would be worse than the mentor seeing it.
-      await c.query(
-        `delete from slots
-          where mentor_id=$1 and status='open'
-            and (starts_at at time zone (select timezone from mentor_profiles
-                                          where profile_id=$1))::date = $2::date`,
-        [u.id, date]);
+      const tz = (await table(c, 'mentor_profiles').findOne({ _id: u.id }))?.timezone;
+      if (!tz) return;
+      const open = await table(c, 'slots').find({ mentor_id: u.id, status: 'open' });
+      await table(c, 'slots').remove({
+        _id: { $in: open.filter((sl) => dateIn(sl.starts_at, tz) === date).map((sl) => sl._id) },
+      });
     });
     redirect('/availability?msg=' + encodeURIComponent(
       'Date blocked. Open slots removed; anything already booked is untouched.'));
@@ -90,13 +85,14 @@ export default async function Availability(
     if (!u) redirect('/login');
     const link = String(formData.get('meeting_link') ?? '').trim() || null;
     await withUser(u.id, async (c) => {
-      await c.query(
-        `insert into mentor_profiles (profile_id, meeting_link) values ($1,$2)
-         on conflict (profile_id) do update set meeting_link = excluded.meeting_link`,
-        [u.id, link]);
+      const profiles = table(c, 'mentor_profiles');
+      if (await profiles.findOne({ _id: u.id })) {
+        await profiles.update({ _id: u.id }, { $set: { meeting_link: link } });
+      } else {
+        await profiles.insert({ _id: u.id, meeting_link: link });
+      }
       // Push the new link onto slots nobody has booked yet.
-      await c.query(`update slots set meeting_link=$2 where mentor_id=$1 and status='open'`,
-        [u.id, link]);
+      await table(c, 'slots').update({ mentor_id: u.id, status: 'open' }, { $set: { meeting_link: link } });
     });
     redirect('/availability?msg=' + encodeURIComponent('Meeting link saved.'));
   }
@@ -105,8 +101,7 @@ export default async function Availability(
     'use server';
     const u = await currentUser();
     if (!u) redirect('/login');
-    const n = await withUser(u.id, async (c) =>
-      (await c.query<{ n: number }>('select app.generate_slots($1,4) as n', [u.id])).rows[0].n);
+    const n = await withUser(u.id, (c) => generateSlots(c, u.id, 4));
     redirect('/availability?msg=' + encodeURIComponent(`Published ${n} new slot(s).`));
   }
 

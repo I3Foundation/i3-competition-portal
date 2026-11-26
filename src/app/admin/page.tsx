@@ -1,13 +1,13 @@
 import { redirect } from 'next/navigation';
 import { withUser } from '@/lib/db';
+import { table } from '@/lib/authz';
+import { ENUMS, isDuplicate } from '@/lib/schema';
+import { activeSeasonId, suppressedIds } from '@/lib/system';
+import { byEnumOrder, latestThread, peopleWithTeams } from '@/lib/queries';
 import { currentUser } from '@/lib/session';
 
 export const dynamic = 'force-dynamic';
 
-type TeamRow = {
-  id: string; name: string; school: string | null; members: number;
-  claims: number; threads: number; replies: number; bookings: number;
-};
 type StatusRow = { status: string; n: number };
 type Person = { id: string; full_name: string; email: string; role: string; team_name: string | null };
 
@@ -19,49 +19,50 @@ export default async function Admin(
   if (user.role !== 'admin') redirect('/');
   const { msg, err } = await searchParams;
 
-  const data = await withUser(user.id, async (c) => ({
-    teams: (await c.query<TeamRow>(
-      `select t.id, t.name, t.school,
-              (select count(*) from team_members m where m.team_id=t.id) as members,
-              (select count(*) from claims cl where cl.team_id=t.id and cl.status='active') as claims,
-              (select count(*) from outreach_threads ot where ot.team_id=t.id) as threads,
-              (select count(*) from outreach_threads ot
-                where ot.team_id=t.id and ot.status in ('replied','interested')) as replies,
-              (select count(*) from bookings bk where bk.team_id=t.id and bk.cancelled_at is null) as bookings
-         from teams t
-        where t.season_id = (select id from seasons where is_active)
-        order by t.name`)).rows,
-    statuses: (await c.query<StatusRow>(
-      `select status, count(*)::int as n from outreach_threads
-        where team_id is not null group by status order by status`)).rows,
-    unclaimed: Number((await c.query(
-      `select count(*) n from organizations o
-        where o.kind='business'
-          and not exists (select 1 from claims c
-                           where c.organization_id=o.id and c.status='active')`)).rows[0].n),
-    recruiting: (await c.query<{ schools: number; teachers: number; replied: number; dead: number; queue: number }>(
-      `select
-         (select count(*) from organizations where kind='school')::int as schools,
-         (select count(*) from contacts where kind='teacher')::int as teachers,
-         (select count(*) from contacts c
-           where c.kind='teacher' and exists (
-             select 1 from outreach_threads t
-              where t.contact_id=c.id and t.status in ('replied','interested')))::int as replied,
-         (select count(*) from contacts
-           where kind='teacher' and app.is_suppressed(id,'email'))::int as dead,
-         (select count(*) from contacts c
-           left join lateral (select status, last_activity_at from outreach_threads t
-                               where t.contact_id=c.id order by t.last_activity_at desc limit 1) t on true
-           where c.kind='teacher' and not app.is_suppressed(c.id,'email')
-             and (t.status is null or (t.status in ('sent','no_response')
-                  and t.last_activity_at < now() - interval '7 days')))::int as queue`)).rows[0],
-    people: (await c.query<Person>(
-      `select p.id, p.full_name, p.email, p.role, t.name as team_name
-         from profiles p
-         left join team_members tm on tm.profile_id=p.id
-         left join teams t on t.id=tm.team_id
-        order by case p.role when 'admin' then 0 when 'mentor' then 1 else 2 end, p.full_name`)).rows,
-  }));
+  const data = await withUser(user.id, async (c) => {
+    const season = await activeSeasonId(c);
+    const threads = table(c, 'outreach_threads');
+    const teams = await Promise.all(
+      (await table(c, 'teams').find({ season_id: season }, { sort: { name: 1 } })).map(async (t) => ({
+        id: t._id, name: t.name, school: t.school,
+        members: await table(c, 'team_members').count({ team_id: t._id }),
+        claims: await table(c, 'claims').count({ team_id: t._id, status: 'active' }),
+        threads: await threads.count({ team_id: t._id }),
+        replies: await threads.count({ team_id: t._id, status: { $in: ['replied', 'interested'] } }),
+        bookings: await table(c, 'bookings').count({ team_id: t._id, cancelled_at: null }),
+      })));
+
+    const statuses = byEnumOrder(
+      await threads.aggregate<StatusRow>([
+        { $match: { team_id: { $ne: null } } },
+        { $group: { _id: '$status', n: { $sum: 1 } } },
+        { $project: { _id: 0, status: '$_id', n: 1 } },
+      ]), ENUMS.thread_status, (r) => r.status);
+
+    const claimed = await table(c, 'claims').find({ status: 'active' }, { projection: { organization_id: 1 } });
+    const unclaimed = await table(c, 'organizations').count({
+      kind: 'business', _id: { $nin: claimed.map((r) => r.organization_id) },
+    });
+
+    const teachers = await table(c, 'contacts').aggregate<{ _id: string; t: { status: string; last_activity_at: Date } | null }>(
+      [{ $match: { kind: 'teacher' } }, ...latestThread]);
+    const blocked = await suppressedIds(c, teachers.map((r) => r._id));
+    const repliedIds = await threads.find(
+      { contact_id: { $in: teachers.map((r) => r._id) }, status: { $in: ['replied', 'interested'] } },
+      { projection: { contact_id: 1 } });
+    const weekAgo = Date.now() - 7 * 86400e3;
+    const recruiting = {
+      schools: await table(c, 'organizations').count({ kind: 'school' }),
+      teachers: teachers.length,
+      replied: new Set(repliedIds.map((r) => r.contact_id)).size,
+      dead: teachers.filter((r) => blocked.has(r._id)).length,
+      queue: teachers.filter((r) => !blocked.has(r._id) && (!r.t
+        || (['sent', 'no_response'].includes(r.t.status) && r.t.last_activity_at.getTime() < weekAgo))).length,
+    };
+
+    const people = await table(c, 'profiles').aggregate<Person>(peopleWithTeams(false));
+    return { teams, statuses, unclaimed, recruiting, people };
+  });
 
   async function addTeam(formData: FormData) {
     'use server';
@@ -70,11 +71,11 @@ export default async function Admin(
     const name = String(formData.get('name') ?? '').trim();
     if (!name) redirect('/admin?err=' + encodeURIComponent('Team name required.'));
     try {
-      await withUser(u.id, (c) => c.query(
-        `insert into teams (season_id, name, school, team_email)
-         values ((select id from seasons where is_active),$1,$2,$3)`,
-        [name, String(formData.get('school') ?? '').trim() || null,
-         String(formData.get('team_email') ?? '').trim() || null]));
+      await withUser(u.id, async (c) => table(c, 'teams').insert({
+        season_id: await activeSeasonId(c), name,
+        school: String(formData.get('school') ?? '').trim() || null,
+        team_email: String(formData.get('team_email') ?? '').trim() || null,
+      }));
     } catch {
       redirect('/admin?err=' + encodeURIComponent('A team with that name already exists this season.'));
     }
@@ -88,14 +89,12 @@ export default async function Admin(
     const profileId = String(formData.get('profile_id'));
     const teamId = String(formData.get('team_id'));
     try {
-      await withUser(u.id, (c) => c.query(
-        `insert into team_members (team_id, profile_id, season_id)
-         values ($1,$2,(select season_id from teams where id=$1))`, [teamId, profileId]));
+      // season_id is copied from the team by table().insert().
+      await withUser(u.id, (c) => table(c, 'team_members').insert({ team_id: teamId, profile_id: profileId }));
     } catch (e: unknown) {
-      // unique(profile_id, season_id): already on a team this season.
-      const code = (e as { code?: string }).code;
+      // unique (profile_id, season_id): already on a team this season.
       redirect('/admin?err=' + encodeURIComponent(
-        code === '23505'
+        isDuplicate(e)
           ? 'That student is already on a team this season. Remove them first.'
           : 'Could not assign.'));
     }

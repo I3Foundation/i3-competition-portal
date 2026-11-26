@@ -2,6 +2,7 @@ import 'server-only';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { cookies } from 'next/headers';
 import { withUser } from './db';
+import { table } from './authz';
 
 const COOKIE = 'i3_session';
 
@@ -12,7 +13,7 @@ const COOKIE = 'i3_session';
  *
  * Phase 0 proper replaces this with Supabase magic-link auth. The only thing
  * the rest of the app depends on is `currentUser()`, so that swap is contained
- * to this file plus app.current_user_id() in db/policies.sql.
+ * to this file plus resolveActor() in src/lib/db.ts.
  */
 function sign(value: string): string {
   const secret = process.env.SESSION_SECRET ?? 'dev-secret-change-me';
@@ -54,17 +55,15 @@ export async function currentUser(): Promise<CurrentUser | null> {
   const id = await sessionUserId();
   if (!id) return null;
   return withUser(id, async (c) => {
-    const { rows } = await c.query<CurrentUser>(
-      `select p.id, p.email, p.full_name, p.role,
-              tm.team_id, t.name as team_name
-         from profiles p
-         left join team_members tm on tm.profile_id = p.id
-         left join teams t on t.id = tm.team_id
-         left join seasons s on s.id = tm.season_id and s.is_active
-        where p.id = $1`,
-      [id],
-    );
-    return rows[0] ?? null;
+    // c.user is resolved by withUser: role, and the team in the active season.
+    if (!c.user) return null;
+    const p = await table(c, 'profiles').findOne({ _id: id });
+    if (!p) return null;
+    const team = c.user.teamId ? await table(c, 'teams').findOne({ _id: c.user.teamId }) : null;
+    return {
+      id: p._id, email: p.email, full_name: p.full_name, role: p.role,
+      team_id: team?._id ?? null, team_name: team?.name ?? null,
+    };
   });
 }
 

@@ -1,6 +1,10 @@
 import Link from 'next/link';
 import { redirect } from 'next/navigation';
+import type { Document } from 'mongodb';
 import { withUser } from '@/lib/db';
+import { table } from '@/lib/authz';
+import { innerJoin } from '@/lib/queries';
+import { daysSince, toChar } from '@/lib/tz';
 import { currentUser } from '@/lib/session';
 
 export const dynamic = 'force-dynamic';
@@ -16,21 +20,24 @@ export default async function Outreach() {
   if (!user) redirect('/login');
 
   const rows = await withUser(user.id, async (c) =>
-    (await c.query<Row>(
-      // No team filter in this query on purpose -- RLS applies it. A student on
-      // another team running this exact SQL gets their own rows, never these.
-      `select t.id, t.subject, t.status, o.name::text as business_name,
-              ct.email::text as business_email, p.full_name as sender,
-              to_char(t.last_activity_at,'Mon DD') as last,
-              (select count(*) from messages m
-                where m.thread_id=t.id and m.direction='inbound') as replies,
-              extract(day from now() - t.last_activity_at)::int as days_quiet
-         from outreach_threads t
-         join contacts ct on ct.id = t.contact_id
-         join organizations o on o.id = ct.organization_id
-         join profiles p on p.id = t.sender_id
-        order by t.last_activity_at desc`,
-    )).rows,
+    // No team filter in this query on purpose -- the outreach_threads policy
+    // applies it. A student on another team running this exact pipeline gets
+    // their own rows, never these.
+    (await table(c, 'outreach_threads').aggregate<Document>([
+      ...innerJoin('contacts', 'contact_id', 'ct'),
+      ...innerJoin('organizations', 'ct.organization_id', 'o'),
+      ...innerJoin('profiles', 'sender_id', 'p'),
+      { $lookup: {
+        from: 'messages', localField: '_id', foreignField: 'thread_id', as: 'replies',
+        pipeline: [{ $match: { direction: 'inbound' } }, { $project: { _id: 1 } }],
+      } },
+      { $sort: { last_activity_at: -1 } },
+    ])).map((t): Row => ({
+      id: t._id, subject: t.subject, status: t.status, business_name: t.o.name,
+      business_email: t.ct.email ?? null, sender: t.p.full_name,
+      last: toChar(t.last_activity_at, 'Mon DD')!, replies: t.replies.length,
+      days_quiet: daysSince(t.last_activity_at),
+    })),
   );
 
   const stale = rows.filter((r) => r.status === 'sent' && r.days_quiet >= 7);

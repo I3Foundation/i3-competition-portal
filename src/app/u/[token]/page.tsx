@@ -1,5 +1,6 @@
 import { redirect } from 'next/navigation';
 import { withUser } from '@/lib/db';
+import { unsubscribeByToken } from '@/lib/system';
 
 export const dynamic = 'force-dynamic';
 
@@ -12,9 +13,9 @@ export const dynamic = 'force-dynamic';
  * a scanner swept an inbox. So the GET renders a confirmation and only the POST
  * below writes anything.
  *
- * Authorization is the token itself, verified inside
- * app.unsubscribe_by_token() — a security definer function that can write one
- * suppression row for that contact and nothing else. The page never reads
+ * Authorization is the token itself, verified inside unsubscribeByToken() in
+ * src/lib/system.ts, which can write one suppression row for that contact and
+ * nothing else. The page never reads
  * contact data, so a leaked token discloses no personal information.
  */
 export default async function Unsubscribe({
@@ -30,10 +31,8 @@ export default async function Unsubscribe({
     'use server';
     const t = String(formData.get('token') ?? '');
     const reason = String(formData.get('reason') ?? '').trim() || null;
-    // Runs with no user: the function is security definer and token-scoped.
-    const ok = await withUser(null, async (c) =>
-      (await c.query<{ ok: boolean }>(
-        'select app.unsubscribe_by_token($1,$2) as ok', [t, reason])).rows[0].ok);
+    // Runs with no user: the function bypasses policy and is token-scoped.
+    const ok = await withUser(null, (c) => unsubscribeByToken(c, t, reason));
     redirect(`/u/${encodeURIComponent(t)}?${ok ? 'done=1' : 'bad=1'}`);
   }
 

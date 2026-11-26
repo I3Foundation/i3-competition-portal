@@ -1,6 +1,7 @@
 import Link from 'next/link';
 import { redirect } from 'next/navigation';
 import { withUser } from '@/lib/db';
+import { table } from '@/lib/authz';
 import { currentUser } from '@/lib/session';
 
 export const dynamic = 'force-dynamic';
@@ -10,24 +11,23 @@ export default async function Home() {
   if (!user) redirect('/login');
 
   const stats = await withUser(user.id, async (c) => {
-    const one = async (sql: string, p: unknown[] = []) =>
-      Number((await c.query(sql, p)).rows[0]?.n ?? 0);
+    const now = new Date();
+    const claimedOrgs = await table(c, 'claims').find({ status: 'active' }, { projection: { organization_id: 1 } });
+    const upcomingSlots = await table(c, 'slots').find({ starts_at: { $gt: now } }, { projection: { _id: 1 } });
     return {
-      season: (await c.query<{ name: string }>('select name from seasons where is_active')).rows[0]?.name,
-      businesses: await one(`select count(*) n from organizations where kind='business'`),
-      unclaimed: await one(
-        `select count(*) n from organizations o
-          where o.kind='business'
-            and not exists (select 1 from claims c
-                             where c.organization_id=o.id and c.status='active')`),
+      season: (await table(c, 'seasons').findOne({ is_active: true }))?.name,
+      businesses: await table(c, 'organizations').count({ kind: 'business' }),
+      unclaimed: await table(c, 'organizations').count({
+        kind: 'business', _id: { $nin: claimedOrgs.map((r) => r.organization_id) },
+      }),
       ourClaims: user.team_id
-        ? await one(`select count(*) n from claims where team_id=$1 and status='active'`, [user.team_id])
+        ? await table(c, 'claims').count({ team_id: user.team_id, status: 'active' })
         : 0,
-      ourThreads: await one('select count(*) n from outreach_threads'),
-      openSlots: await one(`select count(*) n from slots where status='open' and starts_at > now()`),
-      ourBookings: await one(
-        `select count(*) n from bookings b join slots s on s.id=b.slot_id
-          where b.cancelled_at is null and s.starts_at > now()`),
+      ourThreads: await table(c, 'outreach_threads').count(),
+      openSlots: await table(c, 'slots').count({ status: 'open', starts_at: { $gt: now } }),
+      ourBookings: await table(c, 'bookings').count({
+        cancelled_at: null, slot_id: { $in: upcomingSlots.map((r) => r._id) },
+      }),
     };
   });
 
@@ -59,8 +59,8 @@ export default async function Home() {
         </tbody>
       </table>
       <p className="hint">
-        Every number above is filtered by database row-level security, not by this
-        page. Sign in as another team to confirm the outreach counts change.
+        Every number above is filtered by the access policies in src/lib/authz.ts,
+        not by this page. Sign in as another team to confirm the outreach counts change.
       </p>
     </>
   );

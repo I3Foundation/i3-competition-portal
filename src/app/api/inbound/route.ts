@@ -1,5 +1,9 @@
 import { NextResponse } from 'next/server';
+import type { Document } from 'mongodb';
 import { withUser } from '@/lib/db';
+import { table } from '@/lib/authz';
+import { markWebhookHandled, recordWebhook, threadSenderByToken } from '@/lib/system';
+import { innerJoin } from '@/lib/queries';
 import { verifyInbound, threadTokenFrom } from '@/lib/webhook';
 import { sendMail, unsubscribeUrlFor, replyToFor } from '@/lib/mail';
 
@@ -28,37 +32,29 @@ export async function POST(req: Request) {
 
   const eventId = body.messageId ?? `inbound-${Date.now()}`;
 
-  // Record before acting. A NULL id means we have seen this delivery already.
-  const deliveryId = await withUser(null, async (c) =>
-    (await c.query<{ id: string | null }>(
-      'select app.record_webhook($1,$2,$3,$4) as id',
-      ['inbound', eventId, 'reply', raw])).rows[0].id);
+  // Record before acting.
+  const deliveryId = await withUser(null, (c) => recordWebhook(c, 'inbound', eventId, 'reply', body));
 
+  // A NULL id means we have seen this delivery already.
   if (deliveryId === null) {
     return NextResponse.json({ ok: true, duplicate: true });
   }
 
   const token = threadTokenFrom(body.to, body.envelopeTo);
   if (!token) {
-    await withUser(null, (c) =>
-      c.query('select app.mark_webhook_handled($1,$2)',
-        [deliveryId, 'no thread token in recipient address']));
+    await withUser(null, (c) => markWebhookHandled(c, deliveryId, 'no thread token in recipient address'));
     // 200: retrying will not make a token appear. Stored for inspection.
     return NextResponse.json({ ok: true, routed: false, reason: 'no thread token' });
   }
 
-  // The handler has no session, so RLS hides outreach_threads entirely. Resolve
-  // the thread's owner through a security definer function, then do the actual
-  // work as that owner -- who is by definition allowed to see their own thread.
-  // This keeps the webhook from needing broad table access.
-  const senderId = await withUser(null, async (c) =>
-    (await c.query<{ id: string | null }>(
-      'select app.thread_sender_by_token($1) as id', [token])).rows[0].id);
+  // The handler has no session, so the outreach_threads policy hides every
+  // thread. Resolve the thread's owner through threadSenderByToken(), then do
+  // the actual work as that owner -- who is by definition allowed to see their
+  // own thread. This keeps the webhook from needing broad access.
+  const senderId = await withUser(null, (c) => threadSenderByToken(c, token));
 
   if (!senderId) {
-    await withUser(null, (c) =>
-      c.query('select app.mark_webhook_handled($1,$2)',
-        [deliveryId, `unknown thread token ${token}`]));
+    await withUser(null, (c) => markWebhookHandled(c, deliveryId, `unknown thread token ${token}`));
     return NextResponse.json({ ok: true, routed: false, reason: 'unknown token' });
   }
 
@@ -73,51 +69,46 @@ async function attach(
   deliveryId: string,
 ) {
   const result = await withUser(senderId, async (c) => {
-    const { rows } = await c.query<{
-      id: string; contact_id: string; subject: string; team_id: string | null;
-      sender_email: string; sender_name: string; unsubscribe_token: string;
-      reply_token: string;
-    }>(
-      `select t.id, t.contact_id, t.subject, t.team_id,
-              p.email::text as sender_email, p.full_name as sender_name,
-              ct.unsubscribe_token, t.reply_token
-         from outreach_threads t
-         join profiles p on p.id = t.sender_id
-         join contacts ct on ct.id = t.contact_id
-        where t.reply_token = $1`, [token]);
-    const t = rows[0];
+    const [t] = await table(c, 'outreach_threads').aggregate<Document>([
+      { $match: { reply_token: token } },
+      ...innerJoin('profiles', 'sender_id', 'p'),
+      ...innerJoin('contacts', 'contact_id', 'ct'),
+    ]);
     if (!t) return null;
 
-    // provider_message_id is uniquely indexed, so a replay cannot double-insert
-    // even if it slipped past the webhook_deliveries check.
-    await c.query(
-      `insert into messages (thread_id, direction, from_email, to_email, subject,
-                             body_text, body_html, provider_message_id)
-       values ($1,'inbound',$2,$3,$4,$5,$6,$7)
-       on conflict (provider_message_id)
-         where provider_message_id is not null and direction = 'inbound'
-       do nothing`,
-      [t.id, body.from ?? 'unknown', `r+${token}`, body.subject ?? t.subject,
-       body.text ?? null, body.html ?? null, eventId]);
+    // provider_message_id is uniquely indexed for inbound mail, so a replay
+    // cannot double-insert even if it slipped past the webhook_deliveries
+    // check. Checked first because a duplicate-key error would abort the
+    // transaction.
+    const messages = table(c, 'messages');
+    if (!await messages.findOne({ provider_message_id: eventId, direction: 'inbound' })) {
+      await messages.insert({
+        thread_id: t._id, direction: 'inbound', from_email: body.from ?? 'unknown',
+        to_email: `r+${token}`, subject: body.subject ?? t.subject,
+        body_text: body.text ?? null, body_html: body.html ?? null, provider_message_id: eventId,
+      });
+    }
 
     // Only advance a thread that is still waiting. An organiser who already
     // classified this as interested/declined should not be overwritten by a
     // later "thanks!" landing in the same thread.
-    await c.query(
-      `update outreach_threads set status='replied', last_activity_at=now()
-        where id=$1 and status in ('draft','sent','no_response')`, [t.id]);
+    await table(c, 'outreach_threads').update(
+      { _id: t._id, status: { $in: ['draft', 'sent', 'no_response'] } },
+      { $set: { status: 'replied', last_activity_at: new Date() } });
 
-    await c.query(
-      `insert into contact_events (contact_id, kind, actor_id, detail)
-       values ($1,'replied',null,$2)`,
-      [t.contact_id, JSON.stringify({ thread_id: t.id, from: body.from ?? null })]);
+    await table(c, 'contact_events').insert({
+      contact_id: t.contact_id, kind: 'replied', actor_id: null,
+      detail: { thread_id: t._id, from: body.from ?? null },
+    });
 
-    return t;
+    return {
+      id: t._id as string, subject: t.subject as string, sender_email: t.p.email as string,
+      unsubscribe_token: t.ct.unsubscribe_token as string, reply_token: t.reply_token as string,
+    };
   });
 
   if (!result) {
-    await withUser(null, (c) =>
-      c.query('select app.mark_webhook_handled($1,$2)', [deliveryId, 'thread vanished']));
+    await withUser(null, (c) => markWebhookHandled(c, deliveryId, 'thread vanished'));
     return NextResponse.json({ ok: true, routed: false });
   }
 
@@ -135,8 +126,7 @@ async function attach(
     });
   }
 
-  await withUser(null, (c) =>
-    c.query('select app.mark_webhook_handled($1,$2)', [deliveryId, 'reply attached']));
+  await withUser(null, (c) => markWebhookHandled(c, deliveryId, 'reply attached'));
 
   return NextResponse.json({ ok: true, routed: true, threadId: result.id });
 }

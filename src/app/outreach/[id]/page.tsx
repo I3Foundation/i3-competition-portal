@@ -1,6 +1,11 @@
 import Link from 'next/link';
 import { notFound, redirect } from 'next/navigation';
+import type { Document } from 'mongodb';
 import { withUser } from '@/lib/db';
+import { table } from '@/lib/authz';
+import { isSuppressed } from '@/lib/system';
+import { innerJoin, leftJoin } from '@/lib/queries';
+import { toChar } from '@/lib/tz';
 import { currentUser } from '@/lib/session';
 import { sendOutreach } from '@/lib/outreach';
 import { transportName, replyToFor } from '@/lib/mail';
@@ -32,24 +37,27 @@ export default async function ThreadPage({
   const { msg, err } = await searchParams;
 
   const data = await withUser(user.id, async (c) => {
-    // Returns nothing for another team's thread -- RLS, not a check here.
-    const t = (await c.query<Thread>(
-      `select t.id, t.subject, t.status, t.contact_id, t.reply_token,
-              o.name::text as business_name, ct.email::text as business_email,
-              p.full_name as sender, tm.name as team_name,
-              app.is_suppressed(ct.id,'email') as suppressed
-         from outreach_threads t
-         join contacts ct on ct.id=t.contact_id
-         join organizations o on o.id=ct.organization_id
-         join profiles p on p.id=t.sender_id
-         left join teams tm on tm.id=t.team_id
-        where t.id=$1`, [id])).rows[0];
-    if (!t) return null;
-    const m = (await c.query<Msg>(
-      `select id, direction, from_email, to_email, body_text,
-              delivery::text as delivery, error,
-              to_char(sent_at,'Mon DD, HH24:MI') as sent_at
-         from messages where thread_id=$1 order by sent_at`, [id])).rows;
+    // Returns nothing for another team's thread -- the policy, not a check here.
+    const [r] = await table(c, 'outreach_threads').aggregate<Document>([
+      { $match: { _id: id } },
+      ...innerJoin('contacts', 'contact_id', 'ct'),
+      ...innerJoin('organizations', 'ct.organization_id', 'o'),
+      ...innerJoin('profiles', 'sender_id', 'p'),
+      ...leftJoin('teams', 'team_id', 'tm'),
+    ]);
+    if (!r) return null;
+    const t: Thread = {
+      id: r._id, subject: r.subject, status: r.status, contact_id: r.contact_id,
+      reply_token: r.reply_token, business_name: r.o.name, business_email: r.ct.email ?? null,
+      sender: r.p.full_name, team_name: r.tm?.name ?? null,
+      suppressed: await isSuppressed(c, r.contact_id),
+    };
+    const m = (await table(c, 'messages').find({ thread_id: id }, { sort: { sent_at: 1 } }))
+      .map((x): Msg => ({
+        id: x._id, direction: x.direction, from_email: x.from_email, to_email: x.to_email,
+        body_text: x.body_text ?? null, delivery: x.delivery ?? null, error: x.error ?? null,
+        sent_at: toChar(x.sent_at, 'Mon DD, HH24:MI')!,
+      }));
     return { t, m };
   });
   if (!data) notFound();
@@ -61,8 +69,8 @@ export default async function ThreadPage({
     if (!u) redirect('/login');
     const threadId = String(formData.get('thread_id'));
     await withUser(u.id, (c) =>
-      c.query(`update outreach_threads set status=$1, last_activity_at=now() where id=$2`,
-        [String(formData.get('status')), threadId]));
+      table(c, 'outreach_threads').update({ _id: threadId },
+        { $set: { status: String(formData.get('status')), last_activity_at: new Date() } }));
     redirect(`/outreach/${threadId}`);
   }
 
@@ -74,19 +82,20 @@ export default async function ThreadPage({
     const body = String(formData.get('body') ?? '').trim();
     if (!body) redirect(`/outreach/${threadId}`);
     await withUser(u.id, async (c) => {
-      await c.query(
-        `insert into messages (thread_id, direction, from_email, to_email, body_text)
-         values ($1,'inbound',
-                 coalesce((select ct.email::text from outreach_threads ot
-                            join contacts ct on ct.id=ot.contact_id where ot.id=$1),'unknown'),
-                 $2,$3)`, [threadId, u.email, body]);
-      await c.query(
-        `update outreach_threads set status='replied', last_activity_at=now()
-          where id=$1 and status in ('draft','sent','no_response')`, [threadId]);
-      await c.query(
-        `insert into contact_events (contact_id, kind, actor_id, detail)
-         select contact_id,'replied',$2,'{"logged_by_hand":true}'::jsonb
-           from outreach_threads where id=$1`, [threadId, u.id]);
+      const threads = table(c, 'outreach_threads');
+      const thread = await threads.findOne({ _id: threadId });
+      const ct = thread ? await table(c, 'contacts').findOne({ _id: thread.contact_id }) : null;
+      await table(c, 'messages').insert({
+        thread_id: threadId, direction: 'inbound', from_email: ct?.email ?? 'unknown',
+        to_email: u.email, body_text: body,
+      });
+      await threads.update({ _id: threadId, status: { $in: ['draft', 'sent', 'no_response'] } },
+        { $set: { status: 'replied', last_activity_at: new Date() } });
+      if (thread) {
+        await table(c, 'contact_events').insert({
+          contact_id: thread.contact_id, kind: 'replied', actor_id: u.id, detail: { logged_by_hand: true },
+        });
+      }
     });
     redirect(`/outreach/${threadId}?msg=` + encodeURIComponent('Reply recorded.'));
   }

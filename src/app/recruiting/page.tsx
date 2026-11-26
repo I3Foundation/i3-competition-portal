@@ -1,5 +1,10 @@
 import { redirect } from 'next/navigation';
+import type { Document } from 'mongodb';
 import { withUser } from '@/lib/db';
+import { table } from '@/lib/authz';
+import { activeSeasonId, suppressedIds } from '@/lib/system';
+import { innerJoin, latestThread } from '@/lib/queries';
+import { daysSince, toChar } from '@/lib/tz';
 import { currentUser } from '@/lib/session';
 
 export const dynamic = 'force-dynamic';
@@ -27,66 +32,63 @@ export default async function Recruiting({
   const sp = await searchParams;
   const days = Math.max(1, Number(sp.days ?? 7) || 7);
 
-  const data = await withUser(user.id, async (c) => ({
+  const data = await withUser(user.id, async (c) => {
+    // Every teacher with their school and most recent thread, then the
+    // suppression facts about them. Small enough to shape in code.
+    const teachers = await table(c, 'contacts').aggregate<Document>([
+      { $match: { kind: 'teacher' } },
+      ...innerJoin('organizations', 'organization_id', 'o'),
+      ...latestThread,
+    ]);
+    const ids = teachers.map((t) => t._id);
+    const blocked = await suppressedIds(c, ids);
+    const sups = await table(c, 'suppressions').find({ contact_id: { $in: ids }, lifted_at: null });
+    const softBounces = (id: string) =>
+      sups.filter((x) => x.contact_id === id && x.reason === 'soft_bounce').length;
+    const blockedReason = (id: string) =>
+      sups.find((x) => x.contact_id === id && x.channel === 'email' && x.blocks)?.reason ?? null;
+    const cutoff = Date.now() - days * 86400e3;
+
     // The whole point of the tool: who needs a nudge this week. Contacts whose
     // address is known bad are excluded -- that is what "Unable to send" in the
-    // spreadsheet's Notes column could never do.
-    queue: (await c.query<Queue>(
-      `select c.id, c.full_name, c.email, c.role_title, o.name as school,
-              t.status, extract(day from now() - t.last_activity_at)::int as days,
-              (select count(*) from suppressions s
-                where s.contact_id = c.id and s.reason = 'soft_bounce'
-                  and s.lifted_at is null)::int as soft_bounces
-         from contacts c
-         join organizations o on o.id = c.organization_id
-         left join lateral (
-           select status, last_activity_at from outreach_threads ot
-            where ot.contact_id = c.id order by ot.last_activity_at desc limit 1
-         ) t on true
-        where c.kind = 'teacher'
-          -- One source of truth for sendability. Soft bounces are deliberately
-          -- NOT excluded here: a full mailbox is not a dead address.
-          and not app.is_suppressed(c.id, 'email')
-          and (t.status is null
-               or (t.status in ('sent','no_response')
-                   and t.last_activity_at < now() - make_interval(days => $1)))
-        order by t.last_activity_at nulls first`, [days])).rows,
+    // spreadsheet's Notes column could never do. Soft bounces are deliberately
+    // NOT excluded: a full mailbox is not a dead address.
+    const queue = teachers
+      .filter((t) => !blocked.has(t._id) && (!t.t
+        || (['sent', 'no_response'].includes(t.t.status) && t.t.last_activity_at.getTime() < cutoff)))
+      .sort((x, y) => (x.t?.last_activity_at?.getTime() ?? -Infinity) - (y.t?.last_activity_at?.getTime() ?? -Infinity))
+      .map((t): Queue => ({
+        id: t._id, full_name: t.full_name ?? null, email: t.email ?? null, role_title: t.role_title ?? null,
+        school: t.o.name, status: t.t?.status ?? null,
+        days: t.t ? daysSince(t.t.last_activity_at) : null, soft_bounces: softBounces(t._id),
+      }));
 
-    schools: (await c.query<School>(
-      `select o.id, o.name,
-              count(c.id)::int as contacts,
-              count(*) filter (where t.status is not null)::int as contacted,
-              count(*) filter (where t.status in ('replied','interested'))::int as replied,
-              count(*) filter (where app.is_suppressed(c.id,'email'))::int as blocked,
-              to_char(max(t.last_activity_at),'Mon DD') as last
-         from organizations o
-         left join contacts c on c.organization_id = o.id and c.kind='teacher'
-         left join lateral (
-           select status, last_activity_at from outreach_threads ot
-            where ot.contact_id = c.id order by ot.last_activity_at desc limit 1
-         ) t on true
-        where o.kind = 'school'
-        group by o.id, o.name order by o.name`)).rows,
+    const schools = (await table(c, 'organizations').find({ kind: 'school' }, { sort: { name: 1 } }))
+      .map((o): School => {
+        const mine = teachers.filter((t) => t.organization_id === o._id);
+        const last = Math.max(...mine.map((t) => t.t?.last_activity_at?.getTime() ?? -Infinity));
+        return {
+          id: o._id, name: o.name, contacts: mine.length,
+          contacted: mine.filter((t) => t.t).length,
+          replied: mine.filter((t) => ['replied', 'interested'].includes(t.t?.status)).length,
+          blocked: mine.filter((t) => blocked.has(t._id)).length,
+          last: Number.isFinite(last) ? toChar(new Date(last), 'Mon DD') : null,
+        };
+      });
 
-    contacts: (await c.query<Contact>(
-      `select c.id, c.full_name, c.email, c.role_title, c.notes,
-              o.name as school, t.status,
-              to_char(t.last_activity_at,'YYYY-MM-DD') as last,
-              (select s.reason::text from suppressions s
-                where s.contact_id = c.id and s.channel = 'email'
-                  and s.blocks and s.lifted_at is null limit 1) as blocked_reason,
-              (select count(*) from suppressions s
-                where s.contact_id = c.id and s.reason = 'soft_bounce'
-                  and s.lifted_at is null)::int as soft_bounces
-         from contacts c
-         join organizations o on o.id = c.organization_id
-         left join lateral (
-           select status, last_activity_at from outreach_threads ot
-            where ot.contact_id = c.id order by ot.last_activity_at desc limit 1
-         ) t on true
-        where c.kind = 'teacher'
-        order by o.name, c.full_name nulls last`)).rows,
-  }));
+    const byName = (x: string | null, y: string | null) =>
+      x === y ? 0 : x === null ? 1 : y === null ? -1 : x.localeCompare(y, 'en', { sensitivity: 'base' });
+    const contacts = [...teachers]
+      .sort((x, y) => byName(x.o.name, y.o.name) || byName(x.full_name ?? null, y.full_name ?? null))
+      .map((t): Contact => ({
+        id: t._id, full_name: t.full_name ?? null, email: t.email ?? null, role_title: t.role_title ?? null,
+        notes: t.notes ?? null, school: t.o.name, status: t.t?.status ?? null,
+        last: toChar(t.t?.last_activity_at, 'YYYY-MM-DD'),
+        blocked_reason: blockedReason(t._id), soft_bounces: softBounces(t._id),
+      }));
+
+    return { queue, schools, contacts };
+  });
 
   return (
     <>
@@ -235,25 +237,19 @@ async function logEvent(
 ) {
   'use server';
   await withUser(userId, (c) =>
-    c.query(`insert into contact_events (contact_id, kind, actor_id, detail)
-             values ($1,$2,$3,$4)`, [contactId, kind, userId, JSON.stringify(detail)]));
+    table(c, 'contact_events').insert({ contact_id: contactId, kind, actor_id: userId, detail }));
 }
 
 /** Creates a thread if none exists, otherwise moves the newest one. */
 async function upsertThread(contactId: string, status: string, userId: string, subject: string) {
   'use server';
   await withUser(userId, async (c) => {
-    const { rows } = await c.query<{ id: string }>(
-      `select id from outreach_threads where contact_id=$1
-        order by last_activity_at desc limit 1`, [contactId]);
-    if (rows[0]) {
-      await c.query(
-        `update outreach_threads set status=$1, last_activity_at=now() where id=$2`,
-        [status, rows[0].id]);
+    const threads = table(c, 'outreach_threads');
+    const latest = await threads.findOne({ contact_id: contactId }, { sort: { last_activity_at: -1 } });
+    if (latest) {
+      await threads.update({ _id: latest._id }, { $set: { status, last_activity_at: new Date() } });
     } else {
-      await c.query(
-        `insert into outreach_threads (contact_id, team_id, sender_id, subject, status)
-         values ($1, null, $2, $3, $4)`, [contactId, userId, subject, status]);
+      await threads.insert({ contact_id: contactId, team_id: null, sender_id: userId, subject, status });
     }
   });
 }
@@ -288,9 +284,9 @@ async function markSoftBounce(formData: FormData) {
   const u = await currentUser();
   if (u?.role !== 'admin') redirect('/');
   const id = String(formData.get('id'));
-  await withUser(u.id, (c) =>
-    c.query(`insert into suppressions (contact_id, channel, reason, blocks, source, created_by)
-             values ($1,'email','soft_bounce',false,'organiser',$2)`, [id, u.id]));
+  await withUser(u.id, (c) => table(c, 'suppressions').insert({
+    contact_id: id, channel: 'email', reason: 'soft_bounce', blocks: false, source: 'organiser', created_by: u.id,
+  }));
   await logEvent(id, 'suppressed', u.id, { reason: 'soft_bounce', blocks: false });
   redirect('/recruiting?msg=' + encodeURIComponent(
     'Soft bounce recorded. They remain in the follow-up queue — a full mailbox '
@@ -303,9 +299,9 @@ async function markUnsendable(formData: FormData) {
   const u = await currentUser();
   if (u?.role !== 'admin') redirect('/');
   const id = String(formData.get('id'));
-  await withUser(u.id, (c) =>
-    c.query(`insert into suppressions (contact_id, channel, reason, blocks, source, created_by)
-             values ($1,'email','invalid_address',true,'organiser',$2)`, [id, u.id]));
+  await withUser(u.id, (c) => table(c, 'suppressions').insert({
+    contact_id: id, channel: 'email', reason: 'invalid_address', blocks: true, source: 'organiser', created_by: u.id,
+  }));
   await upsertThread(id, 'bounced', u.id, 'I3 Competition invitation');
   await logEvent(id, 'suppressed', u.id, { reason: 'invalid_address', blocks: true });
   redirect('/recruiting?msg=' + encodeURIComponent(
@@ -326,26 +322,21 @@ async function importRows(formData: FormData) {
   const problems: string[] = [];
 
   await withUser(u.id, async (c) => {
+    const season = await activeSeasonId(c);
+    const orgs = table(c, 'organizations');
+    const contacts = table(c, 'contacts');
     for (const line of lines) {
       const [name, email, school, reply, lastContacted, notes] =
         line.split('\t').map((x) => (x ?? '').trim());
       if (!school) { problems.push(`no school: ${line.slice(0, 40)}`); continue; }
 
-      const { rows: orgRows } = await c.query<{ id: string; inserted: boolean }>(
-        `with ins as (
-           insert into organizations (season_id, kind, name, added_by)
-           values ((select id from seasons where is_active),'school',$1,$2)
-           on conflict (season_id, kind, name) do nothing
-           returning id)
-         select id, true as inserted from ins
-         union all
-         select id, false from organizations
-          where kind='school' and name=$1
-            and season_id=(select id from seasons where is_active)
-          limit 1`, [school, u.id]);
-      const org = orgRows[0];
-      if (!org) { problems.push(`could not resolve school: ${school}`); continue; }
-      if (org.inserted) schools++;
+      // Find or create the school. organizations is case-insensitive, so
+      // "Example High" and "example high" are the same school.
+      let org = await orgs.findOne({ season_id: season, kind: 'school', name: school });
+      if (!org) {
+        org = await orgs.insert({ season_id: season, kind: 'school', name: school, added_by: u.id });
+        schools++;
+      }
 
       // Read delivery state out of the free-text Notes column the spreadsheet
       // used. The soft/hard split matters: a spreadsheet saying "mailbox full"
@@ -355,44 +346,36 @@ async function importRows(formData: FormData) {
       const soft = /soft bounce|mailbox full|over quota|try again|temporar/i.test(n);
       const dead = !soft && /unable to send|hard bounce|bounced|invalid|bad address|no such/i.test(n);
 
-      const { rows: cRows } = await c.query<{ id: string }>(
-        `insert into contacts (organization_id, season_id, kind, full_name, email,
-                               notes, added_by)
-         values ($1,(select id from seasons where is_active),'teacher',
-                 nullif($2,''), nullif($3,''), nullif($4,''), $5)
-         on conflict do nothing
-         returning id`,
-        [org.id, name ?? '', email ?? '', notes ?? '', u.id]);
-
-      if (!cRows[0]) { skipped++; continue; }
+      // Emails already in the registry are skipped, so re-pasting is safe.
+      if (email && await contacts.findOne({ season_id: season, email })) { skipped++; continue; }
+      const contact = await contacts.insert({
+        organization_id: org._id, kind: 'teacher',
+        full_name: name || null, email: email || null, notes: notes || null, added_by: u.id,
+      });
       added++;
-      const contactId = cRows[0].id;
+      const contactId = contact._id;
 
       if (soft || dead) {
-        await c.query(
-          `insert into suppressions (contact_id, channel, reason, blocks, comment,
-                                     source, created_by)
-           values ($1,'email',$2,$3,$4,'import',$5)`,
-          [contactId, soft ? 'soft_bounce' : 'invalid_address', !soft,
-           `Imported from spreadsheet notes: ${n.slice(0, 120)}`, u.id]);
+        await table(c, 'suppressions').insert({
+          contact_id: contactId, channel: 'email', reason: soft ? 'soft_bounce' : 'invalid_address',
+          blocks: !soft, comment: `Imported from spreadsheet notes: ${n.slice(0, 120)}`,
+          source: 'import', created_by: u.id,
+        });
       }
 
-      await c.query(
-        `insert into contact_events (contact_id, kind, actor_id, detail)
-         values ($1,'imported',$2,$3)`,
-        [contactId, u.id, JSON.stringify({ school, soft, dead })]);
+      await table(c, 'contact_events').insert({
+        contact_id: contactId, kind: 'imported', actor_id: u.id, detail: { school, soft, dead },
+      });
 
       const repliedYes = /^y/i.test(reply ?? '');
       const when = lastContacted ? new Date(lastContacted) : null;
       const valid = when && !Number.isNaN(when.getTime());
       if (valid || repliedYes || dead) {
-        await c.query(
-          `insert into outreach_threads (contact_id, team_id, sender_id, subject,
-                                         status, last_activity_at)
-           values ($1, null, $2, 'Imported from spreadsheet', $3, coalesce($4::timestamptz, now()))`,
-          [contactId, u.id,
-           dead ? 'bounced' : repliedYes ? 'replied' : 'sent',
-           valid ? when!.toISOString() : null]);
+        await table(c, 'outreach_threads').insert({
+          contact_id: contactId, team_id: null, sender_id: u.id, subject: 'Imported from spreadsheet',
+          status: dead ? 'bounced' : repliedYes ? 'replied' : 'sent',
+          last_activity_at: valid ? when! : new Date(),
+        });
       }
     }
   });

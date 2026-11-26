@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { withUser } from '@/lib/db';
+import { unsubscribeByToken } from '@/lib/system';
 
 /**
  * RFC 8058 one-click unsubscribe. This is the URL in the List-Unsubscribe
@@ -14,9 +15,8 @@ export async function POST(
   { params }: { params: Promise<{ token: string }> },
 ) {
   const { token } = await params;
-  // No session: app.unsubscribe_by_token is security definer and token-scoped.
-  await withUser(null, (c) =>
-    c.query('select app.unsubscribe_by_token($1,$2)', [token, 'one-click (RFC 8058)']));
+  // No session: unsubscribeByToken bypasses policy and is token-scoped.
+  await withUser(null, (c) => unsubscribeByToken(c, token, 'one-click (RFC 8058)'));
 
   // Always 200. Telling a mail client that a token was unknown achieves
   // nothing and leaks whether it exists.

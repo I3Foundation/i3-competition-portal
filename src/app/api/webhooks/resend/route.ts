@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { withUser } from '@/lib/db';
+import { applyDeliveryEvent, markWebhookHandled, recordWebhook } from '@/lib/system';
 import { verifySvix, mapBounce } from '@/lib/webhook';
 
 /**
@@ -29,18 +30,14 @@ export async function POST(req: Request) {
   const type = evt.type ?? 'unknown';
   const eventId = req.headers.get('svix-id') ?? `resend-${Date.now()}`;
 
-  const deliveryId = await withUser(null, async (c) =>
-    (await c.query<{ id: string | null }>(
-      'select app.record_webhook($1,$2,$3,$4) as id',
-      ['resend', eventId, type, raw])).rows[0].id);
+  const deliveryId = await withUser(null, (c) => recordWebhook(c, 'resend', eventId, type, evt));
 
   if (deliveryId === null) return NextResponse.json({ ok: true, duplicate: true });
 
   const mapped = mapBounce(type, evt.data?.bounce?.type);
   if (!mapped) {
     // Delivered / sent / opened / clicked: nothing to suppress. Recorded only.
-    await withUser(null, (c) =>
-      c.query('select app.mark_webhook_handled($1,$2)', [deliveryId, `ignored: ${type}`]));
+    await withUser(null, (c) => markWebhookHandled(c, deliveryId, `ignored: ${type}`));
     return NextResponse.json({ ok: true, suppressed: false, type });
   }
 
@@ -48,15 +45,13 @@ export async function POST(req: Request) {
   const note = [evt.data?.bounce?.type, evt.data?.bounce?.subType, evt.data?.bounce?.message]
     .filter(Boolean).join(' / ') || type;
 
-  const applied = await withUser(null, async (c) =>
-    (await c.query<{ applied: string | null }>(
-      'select app.apply_delivery_event($1,$2,$3,$4,$5) as applied',
-      [providerId, Array.isArray(evt.data?.to) ? evt.data?.to[0] : (evt.data?.to ?? null),
-       mapped.reason, mapped.blocks, note])).rows[0].applied);
+  const applied = await withUser(null, (c) => applyDeliveryEvent(c, {
+    providerId, to: Array.isArray(evt.data?.to) ? evt.data?.to[0] : (evt.data?.to ?? null),
+    reason: mapped.reason, blocks: mapped.blocks, note,
+  }));
 
-  await withUser(null, (c) =>
-    c.query('select app.mark_webhook_handled($1,$2)',
-      [deliveryId, applied ? `${mapped.reason} applied to ${applied}` : `no contact matched: ${note}`]));
+  await withUser(null, (c) => markWebhookHandled(c, deliveryId,
+    applied ? `${mapped.reason} applied to ${applied}` : `no contact matched: ${note}`));
 
   return NextResponse.json({
     ok: true, type, reason: mapped.reason, blocks: mapped.blocks, contact: applied,

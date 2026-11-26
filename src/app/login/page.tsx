@@ -1,5 +1,7 @@
 import { redirect } from 'next/navigation';
 import { withUser } from '@/lib/db';
+import { table } from '@/lib/authz';
+import { peopleWithTeams } from '@/lib/queries';
 import { signIn } from '@/lib/session';
 
 export const dynamic = 'force-dynamic';
@@ -7,18 +9,9 @@ export const dynamic = 'force-dynamic';
 type Row = { id: string; full_name: string; email: string; role: string; team_name: string | null };
 
 export default async function LoginPage() {
-  // Read with no session: the profiles read policy is `using (true)`, so the
+  // Read with no session: the profiles read policy allows everyone, so the
   // picker works while signed out. Nothing private is reachable here.
-  const people = await withUser(null, async (c) =>
-    (await c.query<Row>(
-      `select p.id, p.full_name, p.email, p.role, t.name as team_name
-         from profiles p
-         left join team_members tm on tm.profile_id = p.id
-         left join teams t on t.id = tm.team_id
-        order by case p.role when 'admin' then 0 when 'mentor' then 1 else 2 end,
-                 t.name nulls first, p.full_name`,
-    )).rows,
-  );
+  const people = await withUser(null, (c) => table(c, 'profiles').aggregate<Row>(peopleWithTeams()));
 
   async function pick(formData: FormData) {
     'use server';

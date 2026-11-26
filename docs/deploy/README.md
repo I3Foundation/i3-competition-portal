@@ -1,15 +1,64 @@
-# Deploying Phase 2a email
+# Deploying
+
+Three parts, in order. Only the first two are needed for a working portal; the
+email part adds automatic reply capture and bounce handling.
+
+## A. Database: MongoDB Atlas
+
+1. Create a free **M0** cluster at cloud.mongodb.com. It is a replica set, which
+   the portal needs for transactions.
+2. **Database Access → Custom Roles → Add**, named `i3_app`, on database `i3`.
+   These are the same privileges `scripts/mongo-init.ts --app-user` grants
+   locally (`APP_ACTIONS` in `scripts/setup/init.ts`):
+
+   | Collection | Actions |
+   |---|---|
+   | `contact_events` | find, insert |
+   | `suppressions`, `webhook_deliveries` | find, insert, update |
+   | every other collection | find, insert, update, remove |
+
+   The missing `update`/`remove` are deliberate: they make the contact timeline
+   append-only and suppressions undeletable at the database level.
+3. **Database Access → Add user** `i3_app` with that role (the app), and a
+   second user with `readWriteAnyDatabase` + `dbAdmin` (setup only).
+4. **Network Access**: allow `0.0.0.0/0`. Vercel has no fixed outbound IPs; the
+   users' passwords are the protection.
+5. Create the collections once, with the admin user:
+
+   ```bash
+   MONGODB_ADMIN_URI='mongodb+srv://admin:...@cluster.xxxxx.mongodb.net/' \
+     pnpm tsx scripts/mongo-init.ts
+   ```
+
+   Re-run it after any change to `src/lib/schema.ts`; it is idempotent. Do not
+   run `scripts/seed.ts` against production.
+
+## B. App: Vercel
+
+1. Import the repo. Set:
+
+   ```
+   MONGODB_URI=mongodb+srv://i3_app:...@cluster.xxxxx.mongodb.net/
+   MONGODB_DB=i3
+   SESSION_SECRET=<openssl rand -hex 32>
+   APP_URL=https://portal.i3competition.com
+   ```
+
+   `MONGODB_URI` must be the `i3_app` user, never the admin one.
+2. Add the domain `portal.i3competition.com` in Vercel and publish the CNAME it
+   gives you in the domain's DNS (Wix), host `portal`.
+
+## C. Email (Phase 2a)
 
 **None of this is needed for the compose-link path** ("send from your own
 email"), which works with no infrastructure whatsoever. Set it up only when you
 want automatic reply capture and bounce handling.
 
-Nothing here is needed to run or review the portal. Without `RESEND_API_KEY` the
-send path uses the dev transport: it runs end to end and records everything, but
-no mail leaves the machine. That is the default so a fresh checkout cannot email
-a real teacher by accident.
+Without `RESEND_API_KEY` the send path uses the dev transport: it runs end to
+end and records everything, but no mail leaves the machine. That is the default
+so a fresh checkout cannot email a real teacher by accident.
 
-## 1. Sending domain
+### 1. Sending domain
 
 Use a **subdomain** — `mail.i3competition.com`. The apex already has forwarding
 MX records and taking those over would break existing email.
@@ -24,7 +73,7 @@ On the subdomain, publish:
 **Warm up.** A brand-new subdomain sending 200 cold emails on day one gets
 filtered. Start at a handful a day and raise `SEND_CAP_PER_DAY` over two weeks.
 
-## 2. Resend
+### 2. Resend
 
 ```
 RESEND_API_KEY=re_...
@@ -38,7 +87,7 @@ Point a Resend webhook at `POST /api/webhooks/resend` and subscribe to
 verification is Svix, and it **fails closed** — without the secret every event
 is rejected with 401.
 
-## 3. Inbound replies
+### 3. Inbound replies
 
 `docs/deploy/inbound-worker.js` is a Cloudflare Email Routing Worker. Email
 Routing is free and only needs MX on the subdomain.
@@ -55,7 +104,7 @@ address more often than you would expect.
 If the domain is not on Cloudflare, Postmark inbound works the same way — POST
 the parsed message to `/api/inbound` with the HMAC headers.
 
-## 4. The one thing that will bite you
+### 4. The one thing that will bite you
 
 The bounce mapping in `src/lib/webhook.ts`. Only a **provably permanent** failure
 may block sending; everything else — transient, undetermined, delayed — must be a
@@ -70,7 +119,7 @@ save you here, because the webhook is *telling* it the bounce was hard.
 If you switch providers, re-read `mapBounce()` against the new provider's bounce
 taxonomy before sending anything.
 
-## 5. Verify a real deployment
+### 5. Verify a real deployment
 
 ```bash
 pnpm test:webhooks            # against a local dev server

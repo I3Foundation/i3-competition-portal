@@ -1,5 +1,9 @@
 import { redirect } from 'next/navigation';
+import type { Document } from 'mongodb';
 import { withUser } from '@/lib/db';
+import { table } from '@/lib/authz';
+import { innerJoin } from '@/lib/queries';
+import { toChar } from '@/lib/tz';
 import { currentUser } from '@/lib/session';
 
 export const dynamic = 'force-dynamic';
@@ -13,24 +17,25 @@ export default async function Bookings() {
   const user = await currentUser();
   if (!user) redirect('/login');
 
-  // RLS scopes this: a team sees its own, a mentor sees bookings on their slots.
+  // The bookings policy scopes this: a team sees its own, a mentor sees
+  // bookings on their slots.
   const rows = await withUser(user.id, async (c) =>
-    (await c.query<Row>(
+    (await table(c, 'bookings').aggregate<Document>([
+      { $match: { cancelled_at: null } },
+      ...innerJoin('slots', 'slot_id', 's'),
+      ...innerJoin('profiles', 's.mentor_id', 'mp'),
+      ...innerJoin('mentor_profiles', 's.mentor_id', 'mtz'),
+      ...innerJoin('teams', 'team_id', 't'),
+      ...innerJoin('profiles', 'booked_by', 'bp'),
+      { $sort: { 's.starts_at': 1 } },
+    ])).map((r): Row => ({
+      id: r._id,
       // Rendered in the mentor's timezone -- see the note in /mentors.
-      `select bk.id,
-              to_char(s.starts_at at time zone mtz.timezone,'Dy Mon DD, HH24:MI') as when,
-              mtz.timezone as tz,
-              mp.full_name as mentor, t.name as team, bk.topic,
-              s.meeting_link as link, bp.full_name as booked_by,
-              s.starts_at < now() as past
-         from bookings bk
-         join slots s on s.id = bk.slot_id
-         join profiles mp on mp.id = s.mentor_id
-         join mentor_profiles mtz on mtz.profile_id = s.mentor_id
-         join teams t on t.id = bk.team_id
-         join profiles bp on bp.id = bk.booked_by
-        where bk.cancelled_at is null
-        order by s.starts_at`)).rows,
+      when: toChar(r.s.starts_at, 'Dy Mon DD, HH24:MI', r.mtz.timezone)!,
+      tz: r.mtz.timezone, mentor: r.mp.full_name, team: r.t.name, topic: r.topic ?? null,
+      link: r.s.meeting_link ?? null, booked_by: r.bp.full_name,
+      past: r.s.starts_at.getTime() < Date.now(),
+    })),
   );
 
   async function cancel(formData: FormData) {
@@ -39,9 +44,8 @@ export default async function Bookings() {
     if (!u) redirect('/login');
     const id = String(formData.get('id'));
     await withUser(u.id, async (c) => {
-      const { rows } = await c.query<{ slot_id: string }>(
-        `update bookings set cancelled_at=now() where id=$1 returning slot_id`, [id]);
-      if (rows[0]) await c.query(`update slots set status='open' where id=$1`, [rows[0].slot_id]);
+      const [booking] = await table(c, 'bookings').update({ _id: id }, { $set: { cancelled_at: new Date() } });
+      if (booking) await table(c, 'slots').update({ _id: booking.slot_id }, { $set: { status: 'open' } });
     });
     redirect('/bookings');
   }

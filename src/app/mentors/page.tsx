@@ -1,5 +1,10 @@
 import { redirect } from 'next/navigation';
+import type { Document } from 'mongodb';
 import { withUser } from '@/lib/db';
+import { table } from '@/lib/authz';
+import { isDuplicate } from '@/lib/schema';
+import { innerJoin } from '@/lib/queries';
+import { toChar } from '@/lib/tz';
 import { currentUser } from '@/lib/session';
 
 export const dynamic = 'force-dynamic';
@@ -15,24 +20,23 @@ export default async function Mentors(
   const { msg, err } = await searchParams;
 
   const { mentors, slots } = await withUser(user.id, async (c) => ({
-    mentors: (await c.query<Mentor>(
-      `select p.id, p.full_name, m.bio, m.expertise
-         from profiles p join mentor_profiles m on m.profile_id = p.id
-        where p.role='mentor' order by p.full_name`)).rows,
-    slots: (await c.query<Slot>(
-      // Times are rendered in the mentor's own timezone. Formatting the raw
-      // timestamptz would use the server's zone (UTC in Docker), showing a
-      // 16:00 slot as 20:00.
-      `select s.id, s.mentor_id,
-              to_char(s.starts_at at time zone mp.timezone,'HH24:MI') as when,
-              to_char(s.starts_at at time zone mp.timezone,'Dy Mon DD') as day,
-              mp.timezone as tz,
-              s.status='booked' as taken
-         from slots s
-         join mentor_profiles mp on mp.profile_id = s.mentor_id
-        where s.starts_at > now()
-          and s.starts_at < now() + interval '28 days'
-        order by s.starts_at`)).rows,
+    mentors: (await table(c, 'profiles').aggregate<Document>([
+      { $match: { role: 'mentor' } },
+      ...innerJoin('mentor_profiles', '_id', 'm'),
+      { $sort: { full_name: 1 } },
+    ])).map((p): Mentor => ({ id: p._id, full_name: p.full_name, bio: p.m.bio ?? null, expertise: p.m.expertise })),
+    slots: (await table(c, 'slots').aggregate<Document>([
+      { $match: { starts_at: { $gt: new Date(), $lt: new Date(Date.now() + 28 * 86400e3) } } },
+      ...innerJoin('mentor_profiles', 'mentor_id', 'mp'),
+      { $sort: { starts_at: 1 } },
+    ])).map((sl): Slot => ({
+      id: sl._id, mentor_id: sl.mentor_id,
+      // Times are rendered in the mentor's own timezone. Formatting in the
+      // server's zone (UTC in Docker) would show a 16:00 slot as 20:00.
+      when: toChar(sl.starts_at, 'HH24:MI', sl.mp.timezone)!,
+      day: toChar(sl.starts_at, 'Dy Mon DD', sl.mp.timezone)!,
+      tz: sl.mp.timezone, taken: sl.status === 'booked',
+    })),
   }));
 
   async function book(formData: FormData) {
@@ -43,16 +47,13 @@ export default async function Mentors(
     const topic = String(formData.get('topic') ?? '').trim() || null;
     try {
       await withUser(u.id, async (c) => {
-        await c.query(
-          `insert into bookings (slot_id, team_id, booked_by, topic) values ($1,$2,$3,$4)`,
-          [slotId, u.team_id, u.id, topic]);
-        await c.query(`update slots set status='booked' where id=$1`, [slotId]);
+        await table(c, 'bookings').insert({ slot_id: slotId, team_id: u.team_id, booked_by: u.id, topic });
+        await table(c, 'slots').update({ _id: slotId }, { $set: { status: 'booked' } });
       });
     } catch (e: unknown) {
-      // 23505 = unique(slot_id) on bookings: another team got there first.
-      const code = (e as { code?: string }).code;
+      // Duplicate key on unique (slot_id): another team got there first.
       redirect('/mentors?err=' + encodeURIComponent(
-        code === '23505'
+        isDuplicate(e)
           ? 'That slot was just booked by another team. Pick another.'
           : 'Could not book that slot.'));
     }
