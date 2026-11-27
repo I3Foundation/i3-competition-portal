@@ -19,7 +19,7 @@ pnpm dev            # http://localhost:3100
 There is no password. `/login` lists every seeded account — pick one and you are
 signed in as them. Two things worth trying: open the same page as two different
 students (the outreach lists differ because the access policies filter them, not
-the page), and try `/recruiting` as a student (you are redirected, and the
+the page), and try `/admin/recruiting` as a student (you are redirected, and the
 underlying rows are invisible to you even through the data layer).
 
 | Account | Role | Sees |
@@ -38,7 +38,7 @@ agreed.
 
 ## What works now
 
-**Recruiting** (`/recruiting`, admins only) — teachers at schools, replacing the
+**Recruiting** (`/admin/recruiting`, admins only) — teachers at schools, replacing the
 tracking spreadsheet. A follow-up queue of who to nudge (never contacted, or gone
 quiet past N days), excluding addresses that genuinely cannot be reached. A
 per-school rollup so you can see which schools are cold rather than just which
@@ -107,6 +107,30 @@ pnpm test:webhooks   # HTTP-level: signatures, replay, routing, opt-out (needs d
 (the first run downloads a `mongod` binary). `tests/constraints.test.ts` checks
 the indexes and validators as the superuser; `tests/authz.test.ts` is the old
 RLS suite, run as the restricted `i3_app` user through the same code pages use.
+
+## Code layout
+
+```
+src/app/
+  layout.tsx            document shell only
+  (public)/             no sign-in: /login, /u/<token> opt-out
+  (app)/                signed in; layout.tsx is the header + nav (src/lib/nav.ts)
+    page.tsx            home
+    businesses/ outreach/ contacts/ mentors/ bookings/ availability/
+    admin/              admin only: /admin, /admin/recruiting
+  api/                  webhooks and one-click unsubscribe
+```
+
+Each route folder has `page.tsx` (reads and renders) and, if it has forms,
+`actions.ts` (the server actions). Conventions:
+
+- Every page and every action starts with `requireUser()` or
+  `requireRole(...)` from `src/lib/session.ts`. An action is its own POST
+  endpoint and never runs the page or layout check, so it must guard itself.
+  Every export of an `actions.ts` file is reachable this way; keep helpers
+  unexported.
+- Actions report back with `flash(path, 'msg' | 'err', text)` (`src/lib/flash.ts`);
+  pages render it with `<Flash>` (`src/components/Flash.tsx`).
 
 ## How authorization works
 

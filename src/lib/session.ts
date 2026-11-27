@@ -1,7 +1,9 @@
 import 'server-only';
 import { createHmac, timingSafeEqual } from 'node:crypto';
+import { cache } from 'react';
 import { cookies } from 'next/headers';
-import { withUser } from './db';
+import { redirect } from 'next/navigation';
+import { type Role, withUser } from './db';
 import { table } from './authz';
 
 const COOKIE = 'i3_session';
@@ -51,7 +53,11 @@ export type CurrentUser = {
   team_id: string | null; team_name: string | null;
 };
 
-export async function currentUser(): Promise<CurrentUser | null> {
+/**
+ * The signed-in user, or null. Cached per request, so the layout, the page and
+ * an action can all call it without each opening its own transaction.
+ */
+export const currentUser = cache(async (): Promise<CurrentUser | null> => {
   const id = await sessionUserId();
   if (!id) return null;
   return withUser(id, async (c) => {
@@ -65,11 +71,23 @@ export async function currentUser(): Promise<CurrentUser | null> {
       team_id: team?._id ?? null, team_name: team?.name ?? null,
     };
   });
-}
+});
 
-/** Current user or throw. For pages that are already behind a sign-in check. */
+/** The signed-in user, or a redirect to /login. Use in every page and action. */
 export async function requireUser(): Promise<CurrentUser> {
   const u = await currentUser();
-  if (!u) throw new Error('not signed in');
+  if (!u) redirect('/login');
+  return u;
+}
+
+/**
+ * The signed-in user if they hold one of `roles`, otherwise a redirect home.
+ *
+ * Call this in the page AND in each of its server actions. An action is its
+ * own POST endpoint: a layout or page check never runs for it.
+ */
+export async function requireRole(...roles: Role[]): Promise<CurrentUser> {
+  const u = await requireUser();
+  if (!roles.includes(u.role)) redirect('/');
   return u;
 }

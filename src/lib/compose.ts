@@ -1,5 +1,5 @@
 import 'server-only';
-import { appUrl } from './mail';
+import { appUrl, unsubscribeFooter } from './mail';
 
 /**
  * Compose links: open the student's own mail client with everything prefilled,
@@ -17,17 +17,6 @@ import { appUrl } from './mail';
 
 /** The 2083-char IE limit is long gone, but OS handlers still truncate. */
 const SAFE_URL_LENGTH = 1800;
-
-function footerText(unsubscribeUrl: string): string {
-  return [
-    '',
-    '',
-    '---',
-    'You received this because we are inviting schools and local businesses to',
-    'take part in the I³ Competition, a program for high school students.',
-    `To stop receiving these emails: ${unsubscribeUrl}`,
-  ].join('\n');
-}
 
 export type ComposeLinks = {
   mailto: string;
@@ -47,7 +36,7 @@ export function composeLinks(opts: {
   // Human-facing confirmation page, not the one-click POST endpoint: a person
   // reading this in their inbox should land on something they can read.
   const unsubscribeUrl = `${appUrl()}/u/${opts.unsubscribeToken}`;
-  const body = opts.body + footerText(unsubscribeUrl);
+  const body = opts.body + unsubscribeFooter(unsubscribeUrl);
 
   const e = encodeURIComponent;
   const mailto = `mailto:${e(opts.to)}?subject=${e(opts.subject)}&body=${e(body)}`;

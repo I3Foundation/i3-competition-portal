@@ -55,20 +55,24 @@ export function unsubscribeUrlFor(token: string): string {
   return `${appUrl()}/api/u/${token}`;
 }
 
-function footer(unsubscribeUrl: string): string {
+/**
+ * The opt-out notice appended to every outreach body, portal-sent or composed.
+ * `pageUrl` is the human confirmation page (/u/...), not the one-click endpoint.
+ */
+export function unsubscribeFooter(pageUrl: string): string {
   return [
     '',
     '',
     '---',
     'You received this because we are inviting schools and local businesses to',
     'take part in the I³ Competition, a program for high school students.',
-    `To stop receiving these emails: ${unsubscribeUrl.replace('/api/u/', '/u/')}`,
+    `To stop receiving these emails: ${pageUrl}`,
   ].join('\n');
 }
 
 export async function sendMail(msg: Outbound): Promise<SendResult> {
   const from = `${msg.fromName} <outreach@${mailDomain()}>`;
-  const text = msg.text + footer(msg.unsubscribeUrl);
+  const text = msg.text + unsubscribeFooter(msg.unsubscribeUrl.replace('/api/u/', '/u/'));
 
   // RFC 8058: both headers must be present for one-click to be offered, and
   // the URL must accept POST. Without List-Unsubscribe-Post, Gmail shows a
