@@ -30,7 +30,8 @@ partnering is team work with exclusive claims.
 ## Stack
 
 - **Next.js (App Router) on Vercel** — one deploy, API routes cover the webhooks.
-- **Supabase** — Postgres + magic-link auth + RLS. Free tier covers this scale.
+- **MongoDB Atlas** — free M0 tier covers this scale. Access policies in
+  `src/lib/authz.ts` (see `docs/ADR-003-mongodb.md`).
 - **Resend** — outbound transactional + outreach email.
 - **Cloudflare Email Routing → Worker → webhook** — inbound replies. Free.
   Fallback if the domain isn't on Cloudflare: Postmark inbound.
@@ -80,9 +81,9 @@ Two details that are easy to get wrong and are deliberate here:
   follow every URL in an email; a GET-triggered opt-out would empty the list the
   first time a scanner swept an inbox. The GET renders a confirmation; only a
   POST writes.
-- **The page cannot read contact data.** It has no session, so RLS hides
-  `contacts` entirely. Authorization is the token, consumed inside a
-  `security definer` function that writes one suppression row and can do nothing
+- **The page cannot read contact data.** It has no session, so the access
+  policies hide `contacts` entirely. Authorization is the token, consumed by
+  `unsubscribeByToken()`, which writes one suppression row and can do nothing
   else. A leaked token discloses no personal information.
 
 ### 1. Dedupe is the headline feature
@@ -92,7 +93,7 @@ bakery. That's embarrassing and it burns the lead. The shared business registry
 with exclusive claims is the highest-value thing here — higher than anything in
 scheduling. It is the thing a spreadsheet handles worst.
 
-Exclusivity is enforced by a **partial unique index in Postgres**, not by
+Exclusivity is enforced by a **partial unique index in MongoDB**, not by
 application code, so two simultaneous claims cannot both win.
 
 Claims carry an `expires_at`. A team that claims 30 businesses and contacts none
@@ -174,7 +175,7 @@ makes dedupe work. They do **not** see other teams' message contents or notes.
 | `slots` | read | read | write own | all |
 | `bookings` | write own | none | read own slots | all |
 
-Enforced with Supabase RLS, not client-side filtering.
+Enforced by the server-side access policies in `src/lib/authz.ts`, not client-side filtering.
 
 ---
 

@@ -7,20 +7,35 @@
 #   pnpm db:reset && pnpm dev     # in one terminal
 #   bash scripts/test-webhooks.sh # in another
 #
-# Covers what the SQL suites cannot: signature verification, replay windows,
-# routing, and the GET-must-not-unsubscribe rule. Reads secrets from .env.local.
+# Covers what tests/*.test.ts cannot: signature verification, replay windows,
+# routing, and the GET-must-not-unsubscribe rule. Reads secrets from .env.local,
+# without overriding anything already set in the environment (as Next does).
 set -uo pipefail
 
 BASE="${BASE:-http://localhost:3100}"
-DB="${DB:-i3-portal-db}"
 cd "$(dirname "$0")/.."
-set -a; . ./.env.local; set +a
+if [ -f .env.local ]; then
+  while IFS='=' read -r k v; do
+    [[ "$k" =~ ^[A-Z_][A-Z0-9_]*$ ]] && [ -z "${!k+x}" ] && export "$k=$v"
+  done < .env.local
+fi
+export MONGODB_ADMIN_URI="${MONGODB_ADMIN_URI:-mongodb://root:pw@localhost:57017/?authSource=admin&directConnection=true}"
 
 pass=0; fail=0
 ok()   { printf '  \033[32mPASS\033[0m %s\n' "$1"; pass=$((pass+1)); }
 bad()  { printf '  \033[31mFAIL\033[0m %s  (got: %s)\n' "$1" "$2"; fail=$((fail+1)); }
 check(){ [ "$2" = "$3" ] && ok "$1" || bad "$1" "$2 != $3"; }
-q()    { docker exec -i "$DB" psql -U postgres -d i3 -q -t -A -c "$1"; }
+# Evaluates a JS expression against the database, with `db` in scope.
+q()    { node -e '
+  const { MongoClient } = require("mongodb");
+  (async () => {
+    const client = await new MongoClient(process.env.MONGODB_ADMIN_URI).connect();
+    const db = client.db(process.env.MONGODB_DB || "i3");
+    console.log(await eval("(async () => (" + process.argv[1] + "))()"));
+    await client.close();
+  })();' "$1"; }
+# Contact by email (case-insensitive, via the collection collation) -> its suppressions.
+sups() { echo "db.collection('suppressions').find({ contact_id: (await db.collection('contacts').findOne({ email: '$1' }))._id })"; }
 
 # Admin session cookie, signed the same way src/lib/session.ts does.
 ADMIN_COOKIE=$(node -e '
@@ -68,21 +83,24 @@ check "resend: valid signature 10min old rejected (replay)" \
   "$(SKEW=-600 post resend /api/webhooks/resend '{"type":"email.delivered"}')" 401
 
 echo "== inbound reply routing =="
-TOK=$(q "select reply_token from outreach_threads where id='c0000000-0000-0000-0000-000000000001';")
-before=$(q "select count(*) from messages where thread_id='c0000000-0000-0000-0000-000000000001' and direction='inbound';")
+THREAD=c0000000-0000-0000-0000-000000000001
+TOK=$(q "(await db.collection('outreach_threads').findOne({ _id: '$THREAD' })).reply_token")
+replies() { q "db.collection('messages').countDocuments({ thread_id: '$THREAD', direction: 'inbound' })"; }
+before=$(replies)
 SVIX_ID=x post inbound /api/inbound "{\"to\":\"r+$TOK@mail.i3competition.com\",\"from\":\"rosa@rosaspan.example\",\"subject\":\"Re: hi\",\"text\":\"Yes please.\",\"messageId\":\"<wh-test-1@x>\"}" >/dev/null
-after=$(q "select count(*) from messages where thread_id='c0000000-0000-0000-0000-000000000001' and direction='inbound';")
+after=$(replies)
 check "reply attached to the right thread" "$after" "$((before+1))"
 post inbound /api/inbound "{\"to\":\"r+$TOK@mail.i3competition.com\",\"from\":\"rosa@rosaspan.example\",\"text\":\"Yes please.\",\"messageId\":\"<wh-test-1@x>\"}" >/dev/null
-check "replayed delivery does not duplicate" \
-  "$(q "select count(*) from messages where thread_id='c0000000-0000-0000-0000-000000000001' and direction='inbound';")" "$after"
+check "replayed delivery does not duplicate" "$(replies)" "$after"
 check "unknown token accepted but unrouted" \
   "$(post inbound /api/inbound '{"to":"r+ffffffffffffffff@m","from":"a@b","messageId":"<unk@x>"}')" 200
 check "no token at all accepted but unrouted" \
   "$(post inbound /api/inbound '{"to":"hello@m","from":"a@b","messageId":"<notok@x>"}')" 200
 
 echo "== bounce mapping =="
-sup() { q "select app.is_suppressed(id,'email') from contacts where email='$1';"; }
+# Same rule as isSuppressed() in src/lib/system.ts: any blocking, unlifted email row.
+sup() { q "(await $(sups "$1").toArray()).some((s) => s.channel === 'email' && s.blocks && !s.lifted_at) ? 't' : 'f'"; }
+nsups() { q "(await $(sups "$1").toArray()).length"; }
 post resend /api/webhooks/resend '{"type":"email.bounced","data":{"to":["ralvarez@brookfield.example"],"bounce":{"type":"Transient","subType":"MailboxFull"}}}' >/dev/null
 check "Transient bounce does NOT suppress" "$(sup ralvarez@brookfield.example)" "f"
 post resend /api/webhooks/resend '{"type":"email.bounced","data":{"to":["careers@brookfield.example"],"bounce":{"type":"Undetermined"}}}' >/dev/null
@@ -91,30 +109,27 @@ post resend /api/webhooks/resend '{"type":"email.bounced","data":{"to":["tnakamu
 check "Permanent bounce suppresses" "$(sup tnakamura@brookfield.example)" "t"
 post resend /api/webhooks/resend '{"type":"email.complained","data":{"to":["kosei@northside.example"]}}' >/dev/null
 check "Spam complaint suppresses as unsubscribe" \
-  "$(q "select reason from suppressions s join contacts c on c.id=s.contact_id where c.email='kosei@northside.example';")" "unsubscribed"
+  "$(q "(await $(sups kosei@northside.example).toArray()).map((s) => s.reason).join()")" "unsubscribed"
 post resend /api/webhooks/resend '{"type":"email.delivered","data":{"to":["psandoval@eastview.example"]}}' >/dev/null
 check "Delivered event suppresses nothing" "$(sup psandoval@eastview.example)" "f"
 SVIX_ID=msg_replay post resend /api/webhooks/resend '{"type":"email.bounced","data":{"to":["mquinn@westgate.example"],"bounce":{"type":"Permanent"}}}' >/dev/null
 SVIX_ID=msg_replay post resend /api/webhooks/resend '{"type":"email.bounced","data":{"to":["mquinn@westgate.example"],"bounce":{"type":"Permanent"}}}' >/dev/null
-check "replayed bounce writes one row" \
-  "$(q "select count(*) from suppressions s join contacts c on c.id=s.contact_id where c.email='mquinn@westgate.example';")" "1"
+check "replayed bounce writes one row" "$(nsups mquinn@westgate.example)" "1"
 
 echo "== one-click unsubscribe (RFC 8058) =="
-UT=$(q "select unsubscribe_token from contacts where email='tiverson@westgate.example';")
+UT=$(q "(await db.collection('contacts').findOne({ email: 'tiverson@westgate.example' })).unsubscribe_token")
 curl -s -o /dev/null "$BASE/api/u/$UT"; curl -s -o /dev/null "$BASE/api/u/$UT"
-check "GET does NOT unsubscribe (scanner safety)" \
-  "$(q "select count(*) from suppressions s join contacts c on c.id=s.contact_id where c.email='tiverson@westgate.example';")" "0"
+check "GET does NOT unsubscribe (scanner safety)" "$(nsups tiverson@westgate.example)" "0"
 curl -s -o /dev/null -X POST -d 'List-Unsubscribe=One-Click' "$BASE/api/u/$UT"
 check "POST unsubscribes" "$(sup tiverson@westgate.example)" "t"
 curl -s -o /dev/null -X POST -d 'List-Unsubscribe=One-Click' "$BASE/api/u/$UT"
-check "POST is idempotent" \
-  "$(q "select count(*) from suppressions s join contacts c on c.id=s.contact_id where c.email='tiverson@westgate.example';")" "1"
+check "POST is idempotent" "$(nsups tiverson@westgate.example)" "1"
 check "unknown token returns 200 (no enumeration)" \
   "$(curl -s -o /dev/null -w '%{http_code}' -X POST -d 'x' $BASE/api/u/0000deadbeef0000)" 200
 
 echo "== compose links (send from your own email) =="
-CLEAN=$(q "select id from contacts where email='ralvarez@brookfield.example';")
-SUPC=$(q "select id from contacts where email='mp.sanders@carverton.example';")
+CLEAN=$(q "(await db.collection('contacts').findOne({ email: 'ralvarez@brookfield.example' }))._id")
+SUPC=$(q "(await db.collection('contacts').findOne({ email: 'mp.sanders@carverton.example' }))._id")
 PAGE=$(curl -s -H "Cookie: $ADMIN_COOKIE" "$BASE/outreach/new?contact=$CLEAN")
 echo "$PAGE" | grep -q 'mail.google.com/mail/?view=cm' \
   && ok "Gmail compose link offered for a contactable person" \

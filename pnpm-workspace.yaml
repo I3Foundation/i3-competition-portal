@@ -1,2 +1,4 @@
 allowBuilds:
+  esbuild: false
+  mongodb-memory-server: false
   sharp: set this to true or false

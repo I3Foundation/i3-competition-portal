@@ -1,26 +1,29 @@
 # I³ Competition Portal
 
 Outreach CRM + mentor scheduling for the I³ Competition.
-Scope in `docs/SCOPE.md`. Decisions: `docs/ADR-001-database.md` (Postgres over
-MongoDB), `docs/ADR-002-mautic-review.md` (what we take from Mautic and what we
-refuse).
+Scope in `docs/SCOPE.md`. Decisions: `docs/ADR-003-mongodb.md` (MongoDB, and
+how each Postgres guarantee is kept — supersedes `docs/ADR-001-database.md`),
+`docs/ADR-002-mautic-review.md` (what we take from Mautic and what we refuse).
 
 ## Run it
 
 ```bash
 pnpm install
 cp .env.local.example .env.local
-pnpm db:up          # Postgres in Docker, schema + policies + demo data
+pnpm db:up          # MongoDB in Docker, collections + indexes + demo data
 pnpm dev            # http://localhost:3100
 ```
 
 `pnpm db:reset` rebuilds the database from scratch. Requires Docker.
 
-There is no password. `/login` lists every seeded account — pick one and you are
-signed in as them. Two things worth trying: open the same page as two different
-students (the outreach lists differ because the database filters them, not the
-page), and try `/recruiting` as a student (you are redirected, and the underlying
-rows are invisible to you even at the SQL level).
+Sign-in is by one-time email link, invite-only: an admin adds people on the
+Admin page, and they request a link at `/login`. Locally the dev mail transport
+prints the link in the terminal running `pnpm dev`. Also locally only, `/login`
+lists every seeded account below the form — pick one and you are signed in as
+them. That picker does not exist in a production build. Two things worth trying: open the same page as two different
+students (the outreach lists differ because the access policies filter them, not
+the page), and try `/admin/recruiting` as a student (you are redirected, and the
+underlying rows are invisible to you even through the data layer).
 
 | Account | Role | Sees |
 |---|---|---|
@@ -38,7 +41,7 @@ agreed.
 
 ## What works now
 
-**Recruiting** (`/recruiting`, admins only) — teachers at schools, replacing the
+**Recruiting** (`/admin/recruiting`, admins only) — teachers at schools, replacing the
 tracking spreadsheet. A follow-up queue of who to nudge (never contacted, or gone
 quiet past N days), excluding addresses that genuinely cannot be reached. A
 per-school rollup so you can see which schools are cold rather than just which
@@ -52,7 +55,7 @@ is append-only, so nothing is lost on a later correction. See
 
 **Opt-out** (`/u/<token>`) — public, no sign-in. The GET only renders a
 confirmation; a POST records it. An unsubscribe can never be lifted, enforced by
-a database constraint.
+a database validator.
 
 **Contact timeline** (`/contacts/<id>`) — everything that happened to one
 contact: suppression history with reasons and authors, plus an append-only event
@@ -93,44 +96,63 @@ to go live.
 
 ## Not built yet
 
-AI reply triage (2b), confirmation and reminder emails for mentor bookings, real
-magic-link auth, multi-step follow-up sequences. `docs/SCOPE.md` has the phasing.
+AI reply triage (2b), confirmation and reminder emails for mentor bookings,
+Google sign-in, multi-step follow-up sequences. `docs/SCOPE.md` has the phasing.
 
 ## Tests
 
 ```bash
-pnpm test:webhooks   # HTTP-level: signatures, replay, routing, opt-out
-
-docker cp db/constraint-tests.sql i3-portal-db:/ && \
-  docker exec -i i3-portal-db psql -U postgres -d i3 -f /constraint-tests.sql
-
-docker cp db/rls-tests.sql i3-portal-db:/ && \
-  docker exec -i -e PGPASSWORD=apppw i3-portal-db \
-    psql -U i3_app -d i3 -h localhost -q -t -A -f /rls-tests.sql
+pnpm test            # constraints + authorization, against a throwaway MongoDB
+pnpm test:webhooks   # HTTP-level: signatures, replay, routing, opt-out (needs db:up + dev)
 ```
 
-The RLS tests **must** run as `i3_app`. As `postgres` they all pass
-meaninglessly, because superusers bypass row-level security. Run them after
-`pnpm db:reset` — one test has to commit, so it uses a dedicated
-`ZZ Optout Fixture` contact and guards that no seeded teacher was touched.
+`pnpm test` needs no Docker: each suite starts its own one-node replica set
+(the first run downloads a `mongod` binary). `tests/constraints.test.ts` checks
+the indexes and validators as the superuser; `tests/authz.test.ts` is the old
+RLS suite, run as the restricted `i3_app` user through the same code pages use.
+
+## Code layout
+
+```
+src/app/
+  layout.tsx            document shell only
+  (public)/             no sign-in: /login, /u/<token> opt-out
+  (app)/                signed in; layout.tsx is the header + nav (src/lib/nav.ts)
+    page.tsx            home
+    businesses/ outreach/ contacts/ mentors/ bookings/ availability/
+    admin/              admin only: /admin, /admin/recruiting
+  api/                  webhooks and one-click unsubscribe
+```
+
+Each route folder has `page.tsx` (reads and renders) and, if it has forms,
+`actions.ts` (the server actions). Conventions:
+
+- Every page and every action starts with `requireUser()` or
+  `requireRole(...)` from `src/lib/session.ts`. An action is its own POST
+  endpoint and never runs the page or layout check, so it must guard itself.
+  Every export of an `actions.ts` file is reachable this way; keep helpers
+  unexported.
+- Actions report back with `flash(path, 'msg' | 'err', text)` (`src/lib/flash.ts`);
+  pages render it with `<Flash>` (`src/components/Flash.tsx`).
 
 ## How authorization works
 
-Every rule lives in `db/policies.sql` and is enforced by Postgres. Pages issue
-unfiltered queries — `select * from outreach_threads` returns only the caller's
-rows because of RLS, not because the page filtered them. `src/lib/db.ts` opens a
-transaction per request and sets `app.user_id`, which every policy reads.
+MongoDB has no row-level security, so the policies live in `src/lib/authz.ts`
+and pages reach data only through `table(ctx, name)`, which applies them —
+including inside every `$lookup`. Pages still issue unfiltered queries:
+`table(c, 'outreach_threads').find()` returns only the caller's rows because of
+the policy, not because the page filtered them. `withUser()` in `src/lib/db.ts`
+opens one transaction per call and resolves who the caller is.
 
-Two things will silently void this whole model:
+Two things will silently void this model:
 
-- connecting as `postgres` instead of `i3_app` (superusers bypass RLS)
-- setting `app.user_id` outside a transaction (it becomes a no-op)
+- reading through `ctx.db` instead of `table()` — `tests/authz.test.ts` fails
+  if a file under `src/app` does
+- connecting as an admin user instead of `i3_app`, which loses the database-side
+  guarantee that the contact timeline is append-only
 
-## Moving to Supabase
+`docs/ADR-003-mongodb.md` has the full mapping from the old Postgres rules.
 
-The schema is plain Postgres and already Supabase-shaped. Three changes:
+## Deploying
 
-1. Drop `db/00-local-auth-shim.sql`; Supabase provides `auth.users`.
-2. In `db/policies.sql`, change `app.current_user_id()` to `select auth.uid()`.
-3. Replace `src/lib/session.ts` with Supabase magic-link auth. Nothing else
-   imports it beyond `currentUser()`.
+`docs/deploy/README.md`: MongoDB Atlas, then Vercel, then (optionally) email.

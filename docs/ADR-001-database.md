@@ -1,6 +1,6 @@
 # ADR-001: Postgres/Supabase over MongoDB
 
-**Status:** accepted · **Date:** 2026-09-23
+**Status:** superseded by `docs/ADR-003-mongodb.md` · **Date:** 2026-09-23
 
 ## Context
 
