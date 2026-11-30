@@ -2,12 +2,13 @@ import Link from 'next/link';
 import { withUser } from '@/lib/db';
 import { table } from '@/lib/authz';
 import { ENUMS } from '@/lib/schema';
-import { activeSeasonId, suppressedIds } from '@/lib/system';
+import { activeSeasonId, ADMIN_LINK_HOURS, suppressedIds } from '@/lib/system';
 import { byEnumOrder, latestThread, peopleWithTeams } from '@/lib/queries';
 import { needsFollowUp } from '@/lib/recruiting';
 import { requireRole } from '@/lib/session';
 import { Flash } from '@/components/Flash';
-import { addTeam, assign } from './actions';
+import { addPerson, addTeam, assign } from './actions';
+import { SignInLinkButton } from './SignInLinkButton';
 
 export const dynamic = 'force-dynamic';
 
@@ -121,18 +122,39 @@ export default async function Admin(
       </table>
 
       <h2>People</h2>
+      <p className="hint">
+        Only people listed here can sign in. If someone&apos;s sign-in email
+        isn&apos;t arriving, make them a link and send it directly.
+      </p>
       <table>
-        <thead><tr><th>Name</th><th>Role</th><th>Team</th></tr></thead>
+        <thead><tr><th>Name</th><th>Role</th><th>Team</th><th /></tr></thead>
         <tbody>
           {data.people.map((p) => (
             <tr key={p.id}>
               <td>{p.full_name}<br /><span className="hint">{p.email}</span></td>
               <td>{p.role}</td>
               <td>{p.team_name ?? <span className="empty">unassigned</span>}</td>
+              <td><SignInLinkButton profileId={p.id} hours={ADMIN_LINK_HOURS} /></td>
             </tr>
           ))}
         </tbody>
       </table>
+
+      <form action={addPerson}>
+        <fieldset>
+          <legend>Add a person</legend>
+          <div className="grid">
+            <label>Full name*<br /><input name="full_name" required /></label>
+            <label>Email*<br /><input name="email" type="email" required /></label>
+            <label>Role<br />
+              <select name="role" defaultValue="student">
+                {ENUMS.user_role.map((r) => <option key={r} value={r}>{r}</option>)}
+              </select></label>
+          </div>
+          <p className="hint">Students are put on a team separately, below.</p>
+          <p><button>Add person</button></p>
+        </fieldset>
+      </form>
 
       {unassigned.length > 0 && (
         <form action={assign}>

@@ -264,6 +264,26 @@ export const COLLECTIONS = {
     defaults: () => ({ received_at: now() }),
   },
 
+  // One-time sign-in links. Only a SHA-256 of the token is stored, so a copy of
+  // this collection cannot sign anyone in. Like webhook_deliveries, no user
+  // policy reaches it; only src/lib/system.ts does. created_by is the admin who
+  // made a copy-link, null when the person asked for it themselves.
+  login_tokens: {
+    props: {
+      profile_id: str, token_hash: str, expires_at: date, used_at: dateN,
+      created_by: strN, created_at: date,
+    },
+    required: ['profile_id', 'token_hash', 'expires_at', 'created_at'],
+    indexes: [
+      uniq({ token_hash: 1 }),
+      ix({ profile_id: 1, created_at: -1 }),
+      // MongoDB deletes rows a day after they expire. The day's grace keeps
+      // them countable for the rate limit and readable when debugging.
+      ix({ expires_at: 1 }, { expireAfterSeconds: 86400 }),
+    ],
+    defaults: () => ({ used_at: null, created_by: null, created_at: now() }),
+  },
+
   // _id is the profile id.
   mentor_profiles: {
     props: {

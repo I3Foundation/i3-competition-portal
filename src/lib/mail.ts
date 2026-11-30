@@ -82,14 +82,32 @@ export async function sendMail(msg: Outbound): Promise<SendResult> {
     'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
   };
 
+  return deliver(
+    { from, to: [msg.to], subject: msg.subject, text, reply_to: msg.replyTo, headers },
+    `to=${msg.to} subject="${msg.subject}" reply-to=${msg.replyTo} unsubscribe=${msg.unsubscribeUrl}`,
+  );
+}
+
+/**
+ * A portal email to one of our own users, such as a sign-in link. Not
+ * outreach: no unsubscribe footer or List-Unsubscribe, since you cannot opt
+ * out of signing in. The dev transport prints the whole body, so a local
+ * sign-in link can be clicked from the terminal.
+ */
+export async function sendPortalMail(msg: { to: string; subject: string; text: string }): Promise<SendResult> {
+  return deliver(
+    { from: `I³ Portal <portal@${mailDomain()}>`, to: [msg.to], subject: msg.subject, text: msg.text },
+    `to=${msg.to} subject="${msg.subject}"\n${msg.text}`,
+  );
+}
+
+/** Hands one message to Resend, or, with no API key, logs `devNote` and sends nothing. */
+async function deliver(payload: Record<string, unknown>, devNote: string): Promise<SendResult> {
   if (!process.env.RESEND_API_KEY) {
     // Dev transport. A stable synthetic id keeps provider_message_id unique so
     // the inbound dedupe path behaves exactly as it will in production.
     const id = `dev-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
-    console.log(
-      `[mail:dev] would send to=${msg.to} subject="${msg.subject}" `
-      + `reply-to=${msg.replyTo} unsubscribe=${msg.unsubscribeUrl}`,
-    );
+    console.log(`[mail:dev] would send ${devNote}`);
     return { ok: true, providerMessageId: id, transport: 'dev' };
   }
 
@@ -103,14 +121,7 @@ export async function sendMail(msg: Outbound): Promise<SendResult> {
         Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({
-        from,
-        to: [msg.to],
-        subject: msg.subject,
-        text,
-        reply_to: msg.replyTo,
-        headers,
-      }),
+      body: JSON.stringify(payload),
     });
 
     if (!res.ok) {

@@ -1,24 +1,62 @@
 import { withUser } from '@/lib/db';
 import { table } from '@/lib/authz';
 import { peopleWithTeams } from '@/lib/queries';
-import { pick } from './actions';
+import { devLoginEnabled } from '@/lib/session-cookie';
+import { LOGIN_LINK_MINUTES } from '@/lib/system';
+import { Flash } from '@/components/Flash';
+import { pick, requestLink } from './actions';
 
 export const dynamic = 'force-dynamic';
 
 type Row = { id: string; full_name: string; email: string; role: string; team_name: string | null };
 
-export default async function LoginPage() {
-  // Read with no session: the profiles read policy allows everyone, so the
-  // picker works while signed out. Nothing private is reachable here.
-  const people = await withUser(null, (c) => table(c, 'profiles').aggregate<Row>(peopleWithTeams()));
+export default async function LoginPage(
+  { searchParams }: { searchParams: Promise<{ sent?: string; err?: string }> },
+) {
+  const { sent, err } = await searchParams;
 
   return (
     <>
       <h1>Sign in</h1>
+      {sent ? (
+        <>
+          <p>
+            <strong>Check your email.</strong> If that address belongs to a
+            portal account, a sign-in link is on its way. It expires
+            in {LOGIN_LINK_MINUTES} minutes.
+          </p>
+          <p className="hint">
+            Nothing after a few minutes? Check spam, or ask an organiser for a
+            sign-in link. School email filters sometimes hold these back.
+          </p>
+          <p><a href="/login">Use a different address</a></p>
+        </>
+      ) : (
+        <>
+          <p className="hint">Enter the email address the organisers registered for you.</p>
+          <Flash err={err} />
+          <form action={requestLink}>
+            <input name="email" type="email" size={36} required autoComplete="email" />{' '}
+            <button>Email me a sign-in link</button>
+          </form>
+        </>
+      )}
+
+      {devLoginEnabled() && <DevPicker />}
+    </>
+  );
+}
+
+/** Local development only (see devLoginEnabled). Never rendered in production. */
+async function DevPicker() {
+  // Read with no session: the profiles read policy allows everyone.
+  const people = await withUser(null, (c) => table(c, 'profiles').aggregate<Row>(peopleWithTeams()));
+  return (
+    <>
+      <h2>Development sign-in</h2>
       <p className="hint">
-        Development sign-in — pick any account to see the portal as they see it.
-        Real magic-link auth replaces this before launch; it is stubbed so you can
-        review functionality without email round-trips.
+        Local only — pick any account to see the portal as they see it. This
+        list does not exist on a deployed site.
       </p>
       <table>
         <thead><tr><th>Name</th><th>Role</th><th>Team</th><th /></tr></thead>

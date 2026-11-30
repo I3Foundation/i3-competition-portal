@@ -16,8 +16,11 @@ pnpm dev            # http://localhost:3100
 
 `pnpm db:reset` rebuilds the database from scratch. Requires Docker.
 
-There is no password. `/login` lists every seeded account — pick one and you are
-signed in as them. Two things worth trying: open the same page as two different
+Sign-in is by one-time email link, invite-only: an admin adds people on the
+Admin page, and they request a link at `/login`. Locally the dev mail transport
+prints the link in the terminal running `pnpm dev`. Also locally only, `/login`
+lists every seeded account below the form — pick one and you are signed in as
+them. That picker does not exist in a production build. Two things worth trying: open the same page as two different
 students (the outreach lists differ because the access policies filter them, not
 the page), and try `/admin/recruiting` as a student (you are redirected, and the
 underlying rows are invisible to you even through the data layer).
@@ -93,8 +96,8 @@ to go live.
 
 ## Not built yet
 
-AI reply triage (2b), confirmation and reminder emails for mentor bookings, real
-magic-link auth, multi-step follow-up sequences. `docs/SCOPE.md` has the phasing.
+AI reply triage (2b), confirmation and reminder emails for mentor bookings,
+Google sign-in, multi-step follow-up sequences. `docs/SCOPE.md` has the phasing.
 
 ## Tests
 

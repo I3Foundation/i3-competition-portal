@@ -14,7 +14,7 @@ email part adds automatic reply capture and bounce handling.
    | Collection | Actions |
    |---|---|
    | `contact_events` | find, insert |
-   | `suppressions`, `webhook_deliveries` | find, insert, update |
+   | `suppressions`, `webhook_deliveries`, `login_tokens` | find, insert, update |
    | every other collection | find, insert, update, remove |
 
    The missing `update`/`remove` are deliberate: they make the contact timeline
@@ -32,6 +32,18 @@ email part adds automatic reply capture and bounce handling.
 
    Re-run it after any change to `src/lib/schema.ts`; it is idempotent. Do not
    run `scripts/seed.ts` against production.
+6. Create the active season and the first admin by hand (Atlas Data Explorer or
+   `mongosh` as the admin user). Sign-in is invite-only and there is no admin
+   yet to invite anyone, so this one account has to be made directly. Every
+   other account is then added from **Admin → Add a person**.
+
+   ```js
+   use i3
+   db.seasons.insertOne({ _id: "season-2026", name: "2026", starts_on: "2026-09-08",
+     ends_on: "2026-12-18", is_active: true, created_at: new Date() })
+   db.profiles.insertOne({ _id: "admin-1", email: "you@example.org",
+     full_name: "Your Name", role: "admin", created_at: new Date() })
+   ```
 
 ## B. App: Vercel
 
@@ -45,6 +57,13 @@ email part adds automatic reply capture and bounce handling.
    ```
 
    `MONGODB_URI` must be the `i3_app` user, never the admin one.
+   `SESSION_SECRET` is required: without it, signing in fails with an error in
+   production rather than falling back to a guessable default. Changing it
+   signs everyone out.
+
+   Sign-in links are emailed through Resend (part C). Until that is set up,
+   nobody can receive one, but an admin can still use **Sign-in link** on the
+   Admin page and hand the link over directly.
 2. Add the domain `portal.i3competition.com` in Vercel and publish the CNAME it
    gives you in the domain's DNS (Wix), host `portal`.
 

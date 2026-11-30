@@ -1,45 +1,29 @@
 import 'server-only';
-import { createHmac, timingSafeEqual } from 'node:crypto';
 import { cache } from 'react';
 import { cookies } from 'next/headers';
 import { redirect } from 'next/navigation';
 import { type Role, withUser } from './db';
 import { table } from './authz';
+import { SESSION_DAYS, decodeSession, encodeSession } from './session-cookie';
 
 const COOKIE = 'i3_session';
 
 /**
- * DEV AUTH. Deliberately simple: a signed cookie holding a profile id, plus a
- * user picker at /login. There is no password and no email round-trip, because
- * the point of this build is fast feedback on functionality.
- *
- * Phase 0 proper replaces this with Supabase magic-link auth. The only thing
- * the rest of the app depends on is `currentUser()`, so that swap is contained
- * to this file plus resolveActor() in src/lib/db.ts.
+ * Sessions. People sign in with a one-time emailed link (src/app/(public)/login);
+ * that sets a signed, expiring cookie (src/lib/session-cookie.ts) holding their
+ * profile id. Everything else in the app depends only on currentUser().
  */
-function sign(value: string): string {
-  const secret = process.env.SESSION_SECRET ?? 'dev-secret-change-me';
-  return createHmac('sha256', secret).update(value).digest('hex');
-}
-
-function verify(raw: string | undefined): string | null {
-  if (!raw) return null;
-  const [id, sig] = raw.split('.');
-  if (!id || !sig) return null;
-  const expected = sign(id);
-  // Length check first: timingSafeEqual throws on mismatched buffer lengths.
-  if (sig.length !== expected.length) return null;
-  if (!timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null;
-  return id;
-}
 
 export async function sessionUserId(): Promise<string | null> {
-  return verify((await cookies()).get(COOKIE)?.value);
+  return decodeSession((await cookies()).get(COOKIE)?.value);
 }
 
+/** Starts a session. Call only after proving who this is (a consumed login token). */
 export async function signIn(profileId: string) {
-  (await cookies()).set(COOKIE, `${profileId}.${sign(profileId)}`, {
+  (await cookies()).set(COOKIE, encodeSession(profileId), {
     httpOnly: true, sameSite: 'lax', path: '/',
+    secure: process.env.NODE_ENV === 'production',
+    maxAge: SESSION_DAYS * 86400,
   });
 }
 

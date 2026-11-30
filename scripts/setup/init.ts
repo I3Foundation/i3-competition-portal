@@ -12,6 +12,8 @@ export const APP_ACTIONS: Record<string, string[]> = Object.fromEntries(
     contact_events: ['find', 'insert'],
     suppressions: ['find', 'insert', 'update'],
     webhook_deliveries: ['find', 'insert', 'update'],
+    // Expired rows are removed by the TTL index, not by the app.
+    login_tokens: ['find', 'insert', 'update'],
   } as Record<string, string[]>)[n] ?? ['find', 'insert', 'update', 'remove']]),
 );
 

@@ -1,3 +1,4 @@
+import { createHash, randomBytes } from 'node:crypto';
 import type { Document } from 'mongodb';
 import type { Ctx } from './db';
 import { insertBypassingPolicy } from './authz';
@@ -197,4 +198,69 @@ export async function generateSlots(c: Ctx, mentorId: string, weeks = 4): Promis
     }
   }
   return inserted;
+}
+
+// ------------------------------------------------------------------ sign-in
+
+/** A link the person asked for themselves. Short, because it sits in an inbox. */
+export const LOGIN_LINK_MINUTES = 15;
+/** A link an admin copied to hand over directly (text, chat), so it may be opened later. */
+export const ADMIN_LINK_HOURS = 24;
+/** Links per person per LOGIN_LINK_MINUTES. Stops anyone flooding an inbox. */
+export const LOGIN_RATE_LIMIT = 5;
+
+export const hashLoginToken = (token: string) => createHash('sha256').update(token).digest('hex');
+
+export type IssuedLogin = { token: string; profileId: string; email: string; fullName: string };
+
+/**
+ * Issues a one-time sign-in token. Returns the raw token, which exists only in
+ * the email or the admin's copy-link; the database keeps its hash.
+ *
+ * By email (self-service): runs with no session. Returns null for an unknown
+ * address, and the caller must respond identically either way so the login
+ * form never reveals who has an account. profiles is case-insensitive, so
+ * "Jordan@X.edu" finds "jordan@x.edu".
+ *
+ * By profile id (admin copy-link): the caller must be an admin.
+ *
+ * Both return null once LOGIN_RATE_LIMIT is reached.
+ */
+export async function issueLoginToken(
+  c: Ctx, by: { email: string } | { profileId: string },
+): Promise<IssuedLogin | null> {
+  const byAdmin = 'profileId' in by;
+  if (byAdmin && c.user?.role !== 'admin') throw new Error('only an admin can create a sign-in link for someone');
+
+  const profile = await c.db.collection<Row>('profiles').findOne(
+    byAdmin ? { _id: by.profileId } : { email: by.email.trim() }, s(c));
+  if (!profile) return null;
+
+  const tokens = c.db.collection<Row>('login_tokens');
+  const recent = await tokens.countDocuments({
+    profile_id: profile._id, created_at: { $gt: new Date(Date.now() - LOGIN_LINK_MINUTES * 60e3) },
+  }, s(c));
+  if (recent >= LOGIN_RATE_LIMIT) return null;
+
+  const token = randomBytes(32).toString('base64url');
+  const lifetime = byAdmin ? ADMIN_LINK_HOURS * 3600e3 : LOGIN_LINK_MINUTES * 60e3;
+  await insertBypassingPolicy(c, 'login_tokens', {
+    profile_id: profile._id, token_hash: hashLoginToken(token),
+    expires_at: new Date(Date.now() + lifetime), created_by: byAdmin ? c.user!.id : null,
+  });
+  return { token, profileId: profile._id, email: profile.email, fullName: profile.full_name };
+}
+
+/**
+ * Spends a sign-in token and returns whose it was, or null if it is unknown,
+ * expired or already used. One atomic update, so a link clicked twice at once
+ * signs in once.
+ */
+export async function consumeLoginToken(c: Ctx, token: string): Promise<string | null> {
+  if (!token || token.length < 20) return null;
+  const row = await c.db.collection<Row>('login_tokens').findOneAndUpdate(
+    { token_hash: hashLoginToken(token), used_at: null, expires_at: { $gt: new Date() } },
+    { $set: { used_at: new Date() } },
+    s(c));
+  return (row?.profile_id as string) ?? null;
 }

@@ -152,6 +152,9 @@ export const POLICIES: Record<CollectionName, Policy> = {
 
   // Raw provider payloads. No policy at all: only src/lib/system.ts reaches it.
   webhook_deliveries: {},
+
+  // Sign-in tokens. Same: no policy, only src/lib/system.ts reaches it.
+  login_tokens: {},
 };
 
 // ------------------------------------------------------------- foreign keys
@@ -215,6 +218,10 @@ const FKS: Partial<Record<CollectionName, Fk[]>> = {
     { field: 'booked_by', parent: 'profiles', onDelete: 'restrict' },
   ],
   notifications: [{ field: 'booking_id', parent: 'bookings', onDelete: 'cascade' }],
+  login_tokens: [
+    { field: 'profile_id', parent: 'profiles', onDelete: 'cascade' },
+    { field: 'created_by', parent: 'profiles', onDelete: 'set null' },
+  ],
 };
 
 export class AuthzError extends Error {
