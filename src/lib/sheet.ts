@@ -25,6 +25,8 @@ const TONES: Record<string, Tone> = {
   active: 'green', released: 'slate', converted: 'green', expired: 'amber',
   open: 'green', booked: 'blue', cancelled: 'slate',
   unclaimed: 'slate', claimed: 'blue', yes: 'green', no: 'slate',
+  // contact kinds (templates)
+  teacher: 'blue', business_owner: 'violet',
 };
 
 export function toneFor(value: Cell): Tone {

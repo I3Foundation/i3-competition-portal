@@ -4,6 +4,7 @@ import { table } from '@/lib/authz';
 import { activeSeasonId } from '@/lib/system';
 import { requireRole } from '@/lib/session';
 import { flash } from '@/lib/flash';
+import { draftFromTemplate } from '@/lib/drafts';
 
 const PAGE = '/admin/recruiting';
 
@@ -20,7 +21,9 @@ async function logEvent(contactId: string, kind: string, userId: string, detail:
 async function upsertThread(contactId: string, status: string, userId: string, subject: string) {
   await withUser(userId, async (c) => {
     const threads = table(c, 'outreach_threads');
-    const latest = await threads.findOne({ contact_id: contactId }, { sort: { last_activity_at: -1 } });
+    // Drafts are unsent mail; marking contacted must not turn one into a send.
+    const latest = await threads.findOne(
+      { contact_id: contactId, status: { $ne: 'draft' } }, { sort: { last_activity_at: -1 } });
     if (latest) {
       await threads.update({ _id: latest._id }, { $set: { status, last_activity_at: new Date() } });
     } else {
@@ -48,6 +51,24 @@ export async function bulkLogContact(formData: FormData) {
   if (!ids.length) flash(PAGE, 'err', 'Select at least one teacher.');
   for (const id of ids) await recordContacted(id, u.id);
   flash(PAGE, 'msg', `Marked ${ids.length} teacher${ids.length === 1 ? '' : 's'} as contacted today.`);
+}
+
+/**
+ * A personalised draft from a template for every ticked teacher. Nothing is
+ * sent: the drafts wait on the Email tab for review.
+ */
+export async function bulkDraft(formData: FormData) {
+  const u = await requireRole('admin');
+  const ids = [...new Set(formData.getAll('id').map(String))].filter(Boolean);
+  if (!ids.length) flash(PAGE, 'err', 'Select at least one teacher.');
+  const result = await draftFromTemplate({
+    actorId: u.id, actorName: u.full_name, teamId: null,
+    templateId: String(formData.get('template_id') ?? ''), contactIds: ids,
+  });
+  if ('error' in result) flash(PAGE, 'err', result.error);
+  flash('/admin/email', 'msg', `Drafted ${result.created} email${result.created === 1 ? '' : 's'}`
+    + (result.skipped ? ` (${result.skipped} skipped: no address, opted out, or already drafted)` : '')
+    + '. Review and send them below.');
 }
 
 /** Columns an admin may edit in place on the Recruiting sheet. */

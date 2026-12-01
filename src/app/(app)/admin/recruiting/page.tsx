@@ -2,7 +2,7 @@ import Link from 'next/link';
 import type { Document } from 'mongodb';
 import { withUser } from '@/lib/db';
 import { table } from '@/lib/authz';
-import { suppressedIds } from '@/lib/system';
+import { activeSeasonId, suppressedIds } from '@/lib/system';
 import { innerJoin, latestThread } from '@/lib/queries';
 import { needsFollowUp } from '@/lib/recruiting';
 import { daysSince, toChar } from '@/lib/tz';
@@ -12,12 +12,12 @@ import { DataSheet, type SheetRow } from '@/components/DataSheet';
 import { Workspace } from '@/components/Workspace';
 import { BarList, Card, PageHeader, Stat, pct } from '@/components/ui';
 import {
-  bulkLogContact, editContact, importRows, logContact, markReplied, markSoftBounce, markUnsendable,
+  bulkDraft, bulkLogContact, editContact, importRows, logContact, markReplied, markSoftBounce, markUnsendable,
 } from './actions';
 
 export const dynamic = 'force-dynamic';
 
-const STATE_ORDER = ['never contacted', 'sent', 'no_response', 'replied', 'interested', 'declined',
+const STATE_ORDER = ['never contacted', 'draft', 'sent', 'no_response', 'replied', 'interested', 'declined',
   'invalid_address', 'hard_bounce', 'unsubscribed', 'manual'];
 
 export default async function Recruiting({
@@ -55,7 +55,7 @@ export default async function Recruiting({
       return {
         id: t._id, name: t.full_name ?? null, email: t.email ?? null, school: t.o.name as string,
         role_title: t.role_title ?? null, notes: t.notes ?? null, state, followUp, replied,
-        blocked: reason !== null, contacted: Boolean(t.t), soft,
+        blocked: reason !== null, contacted: Boolean(t.t) && status !== 'draft', drafted: status === 'draft', soft,
         last: toChar(t.t?.last_activity_at, 'YYYY-MM-DD'),
         lastMs: t.t?.last_activity_at?.getTime() ?? null,
         days: t.t ? daysSince(t.t.last_activity_at) : null,
@@ -73,7 +73,10 @@ export default async function Recruiting({
     const coldest = [...bySchool.values()].filter((s) => s.replied === 0)
       .sort((a, b) => a.last - b.last).slice(0, 5);
 
-    return { rows, coldest };
+    const templates = (await table(c, 'email_templates').find({ kind: 'teacher', season_id: await activeSeasonId(c) },
+      { sort: { name: 1 } })).map((t) => ({ id: t._id as string, name: t.name as string }));
+
+    return { rows, coldest, templates };
   });
 
   const rows = data.rows;
@@ -92,7 +95,7 @@ export default async function Recruiting({
 
   const sheetRows: SheetRow[] = rows.map((r) => {
     const tags = [
-      r.followUp && 'followup', !r.contacted && !r.blocked && 'never', r.replied && 'replied',
+      r.followUp && 'followup', !r.contacted && !r.blocked && 'never', r.drafted && 'drafted', r.replied && 'replied',
       r.blocked && 'blocked', r.soft > 0 && 'soft',
     ].filter(Boolean) as string[];
     return {
@@ -145,11 +148,22 @@ export default async function Recruiting({
             chips={[
               { tag: 'followup', label: `Needs follow-up (${days}d)` },
               { tag: 'never', label: 'Never contacted' },
+              { tag: 'drafted', label: 'Drafted' },
               { tag: 'replied', label: 'Replied' },
               { tag: 'soft', label: 'Soft bounced' },
               { tag: 'blocked', label: "Can't contact" },
             ]}
-            bulk={[{ label: 'Mark contacted', action: bulkLogContact }]}
+            bulk={[
+              { label: 'Mark contacted', action: bulkLogContact },
+              ...(data.templates.length ? [{
+                label: 'Draft emails', action: bulkDraft,
+                fields: (
+                  <select name="template_id" aria-label="Template" style={{ padding: '.1rem .4rem', fontSize: '.8rem' }}>
+                    {data.templates.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+                  </select>
+                ),
+              }] : []),
+            ]}
             empty="No teachers yet. Paste your spreadsheet into Import on the right."
           />
         }

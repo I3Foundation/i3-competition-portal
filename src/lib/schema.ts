@@ -195,6 +195,8 @@ export const COLLECTIONS = {
     props: {
       contact_id: str, team_id: strN, sender_id: str, reply_token: str,
       subject: str, status: en(ENUMS.thread_status), last_activity_at: date, created_at: date,
+      // The unsent body while status is 'draft'; cleared once it is sent.
+      draft_body: strN,
     },
     required: ['contact_id', 'sender_id', 'reply_token', 'subject', 'status', 'last_activity_at', 'created_at'],
     indexes: [

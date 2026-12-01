@@ -26,7 +26,7 @@ export default async function Schools() {
       const mine = teachers.filter((t) => t.organization_id === o._id);
       const last = Math.max(...mine.map((t) => t.t?.last_activity_at?.getTime() ?? -Infinity));
       const replied = mine.filter((t) => ['replied', 'interested'].includes(t.t?.status)).length;
-      const contacted = mine.filter((t) => t.t).length;
+      const contacted = mine.filter((t) => t.t && t.t.status !== 'draft').length;
       return {
         id: o._id as string, name: o.name as string, teachers: mine.length, contacted, replied,
         blocked: mine.filter((t) => blocked.has(t._id)).length,

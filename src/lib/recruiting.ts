@@ -2,7 +2,8 @@
  * Whether a teacher belongs in the follow-up queue: never contacted, or
  * contacted before `cutoff` (ms) with no reply. Blocked addresses are left out,
  * because they can never be actioned. Soft bounces deliberately stay in: a
- * full mailbox is not a dead address.
+ * full mailbox is not a dead address. An unsent draft is still waiting on us,
+ * so it stays in too.
  *
  * `t` is the contact's latest thread, as added by `latestThread` in queries.ts.
  */
@@ -13,5 +14,6 @@ export function needsFollowUp(
 ): boolean {
   if (blocked.has(contact._id)) return false;
   const t = contact.t;
-  return !t || (['sent', 'no_response'].includes(t.status) && t.last_activity_at.getTime() < cutoff);
+  return !t || t.status === 'draft'
+    || (['sent', 'no_response'].includes(t.status) && t.last_activity_at.getTime() < cutoff);
 }

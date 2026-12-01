@@ -4,6 +4,8 @@ import { NavLinks } from '@/components/NavLinks';
 const TABS = [
   { href: '/admin', label: 'Overview' },
   { href: '/admin/recruiting', label: 'Recruiting' },
+  { href: '/admin/email', label: 'Email' },
+  { href: '/admin/templates', label: 'Templates' },
   { href: '/admin/schools', label: 'Schools' },
   { href: '/admin/teams', label: 'Teams' },
   { href: '/admin/people', label: 'People' },

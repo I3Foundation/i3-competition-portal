@@ -55,7 +55,7 @@ export default async function Admin(
     const recruiting = {
       schools: await table(c, 'organizations').count({ kind: 'school' }),
       teachers: teachers.length,
-      contacted: teachers.filter((r) => r.t).length,
+      contacted: teachers.filter((r) => r.t && r.t.status !== 'draft').length,
       replied: teachers.filter((r) => ['replied', 'interested'].includes(r.t?.status)).length,
       queue: teachers.filter((r) => needsFollowUp(r, blocked, weekAgo)).length,
     };

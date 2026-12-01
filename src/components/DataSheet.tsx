@@ -59,7 +59,8 @@ export function DataSheet({
   defaultSort?: { key: string; dir: 'asc' | 'desc' } | null;
   storageKey?: string;
   csvName?: string;
-  bulk?: { label: string; action: Action }[];
+  /** Actions on the ticked rows. `fields` renders extra inputs (e.g. a template picker) inside the form. */
+  bulk?: { label: string; action: Action; fields?: ReactNode }[];
   actionsLabel?: string;
   empty?: string;
 }) {
@@ -151,10 +152,11 @@ export function DataSheet({
       {selectable && (
         // Always rendered, so ticking the first row does not shift the rows under the cursor.
         <div className={`bulkbar${selected.size ? '' : ' idle'}`}>
-          {selected.size ? `${selected.size} selected` : 'Tick rows to act on several at once'}
+          <span className="count">{selected.size ? `${selected.size} selected` : 'Tick rows to act on several at once'}</span>
           {bulk.map((b) => (
-            <form key={b.label} action={b.action}>
+            <form key={b.label} action={b.action} className="row">
               {[...selected].map((id) => <input key={id} type="hidden" name="id" value={id} />)}
+              {b.fields}
               <button className="sm primary" disabled={!selected.size}>{b.label}</button>
             </form>
           ))}
