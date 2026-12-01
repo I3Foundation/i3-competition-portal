@@ -8,6 +8,7 @@ import { innerJoin, leftJoin } from '@/lib/queries';
 import { toChar } from '@/lib/tz';
 import { requireUser } from '@/lib/session';
 import { Flash } from '@/components/Flash';
+import { Badge, Card, PageHeader, StatusBadge } from '@/components/ui';
 import { lift } from './actions';
 
 export const dynamic = 'force-dynamic';
@@ -81,20 +82,23 @@ export default async function ContactPage({
 
   return (
     <>
-      <h1>{contact.full_name ?? <span className="empty">unnamed contact</span>}</h1>
-      <p className="hint">
+      <PageHeader
+        title={<>{contact.full_name ?? 'Unnamed contact'}{' '}
+          {contact.suppressed ? <Badge tone="red">do not email</Badge> : <Badge tone="green">emailable</Badge>}</>}
+        right={
+          <span className="row">
+            {!contact.suppressed && contact.email && (
+              <Link className="btn primary" href={`/outreach/new?contact=${contact.id}`}>Write email</Link>
+            )}
+            <Link className="btn" href={contact.org_kind === 'school' ? '/admin/recruiting' : '/businesses'}>← Back</Link>
+          </span>
+        }>
         {contact.school} · {contact.role_title ?? contact.kind.replace('_', ' ')}
         {contact.email ? ` · ${contact.email}` : ''}
         {contact.phone ? ` · ${contact.phone}` : ''}
-      </p>
+      </PageHeader>
       <Flash msg={msg} err={err} />
-
-      <p>
-        {contact.suppressed
-          ? <strong>We may not email this contact.</strong>
-          : 'Emailable.'}
-      </p>
-      {contact.notes && <p className="hint">Notes: {contact.notes}</p>}
+      {contact.notes && <Card title="Notes"><p style={{ margin: 0 }}>{contact.notes}</p></Card>}
 
       <h2>Suppression history</h2>
       <p className="hint">
@@ -108,7 +112,7 @@ export default async function ContactPage({
           <tbody>
             {sups.map((s) => (
               <tr key={s.id} className={s.lifted_at ? undefined : 'mine'}>
-                <td>{s.reason.replace(/_/g, ' ')}<br />
+                <td><StatusBadge status={s.reason} /><br />
                     <span className="hint">{s.channel}{s.source ? ` · ${s.source}` : ''}</span></td>
                 <td>{s.blocks ? 'yes' : <span className="hint">no — still reachable</span>}</td>
                 <td>{s.created_at}
@@ -136,17 +140,17 @@ export default async function ContactPage({
 
       <h2>Timeline</h2>
       {events.length === 0 ? <p className="empty">Nothing recorded.</p> : (
-        <ul className="plain">
+        <ol className="timeline">
           {events.map((e) => (
             <li key={e.id}>
-              <strong>{e.kind}</strong>{' '}
+              <strong>{e.kind.replace(/_/g, ' ')}</strong>{' '}
               <span className="hint">
                 {e.created_at} · {e.actor ?? 'system / recipient'}
                 {Object.keys(e.detail).length > 0 && ` · ${JSON.stringify(e.detail)}`}
               </span>
             </li>
           ))}
-        </ul>
+        </ol>
       )}
 
       {user.role === 'admin' && (
@@ -160,11 +164,6 @@ export default async function ContactPage({
         </>
       )}
 
-      <p>
-        <Link href={contact.org_kind === 'school' ? '/admin/recruiting' : '/businesses'}>
-          ← Back
-        </Link>
-      </p>
     </>
   );
 }

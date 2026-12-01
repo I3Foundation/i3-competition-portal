@@ -5,6 +5,7 @@ import { table } from '@/lib/authz';
 import { innerJoin } from '@/lib/queries';
 import { daysSince, toChar } from '@/lib/tz';
 import { requireUser } from '@/lib/session';
+import { PageHeader, Stat, StatusBadge } from '@/components/ui';
 
 export const dynamic = 'force-dynamic';
 
@@ -42,15 +43,20 @@ export default async function Outreach() {
 
   return (
     <>
-      <h1>Outreach</h1>
-      <p className="hint">
+      <PageHeader title="Outreach" right={<Link className="btn" href="/businesses">Registry →</Link>}>
         {user.role === 'admin'
           ? 'All teams. Message contents are visible to admins only.'
-          : `${user.team_name ?? 'your team'} only — other teams cannot see these threads.`}
-      </p>
+          : `${user.team_name ?? 'your team'} only. Other teams cannot see these threads.`}
+      </PageHeader>
+      <div className="stats">
+        <Stat label="Threads" value={rows.length} />
+        <Stat label="Replied" value={rows.filter((r) => r.status === 'replied' || r.status === 'interested').length} tone="green" />
+        <Stat label="Drafts" value={rows.filter((r) => r.status === 'draft').length} tone="primary" />
+        <Stat label="Quiet 7+ days" value={stale.length} tone="amber" />
+      </div>
 
       {stale.length > 0 && (
-        <p className="err">
+        <p className="flash bad">
           {stale.length} thread{stale.length > 1 ? 's have' : ' has'} been silent
           for a week or more. Consider following up or releasing the claim.
         </p>
@@ -68,9 +74,9 @@ export default async function Outreach() {
               {rows.map((r) => (
                 <tr key={r.id}>
                   <td>{r.business_name}<br /><span className="hint">{r.business_email}</span></td>
-                  <td><Link href={`/outreach/${r.id}`}>{r.subject}</Link></td>
+                  <td><Link href={r.status === 'draft' ? `/outreach/new?draft=${r.id}` : `/outreach/${r.id}`}>{r.subject}</Link></td>
                   <td>{r.sender}</td>
-                  <td>{r.status}</td>
+                  <td><StatusBadge status={r.status} /></td>
                   <td className="num">{r.replies}</td>
                   <td>{r.last}<br /><span className="hint">{r.days_quiet}d ago</span></td>
                 </tr>
@@ -78,7 +84,6 @@ export default async function Outreach() {
             </tbody>
           </table>
         )}
-      <p><Link href="/businesses">Registry →</Link></p>
     </>
   );
 }

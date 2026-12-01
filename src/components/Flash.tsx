@@ -2,8 +2,8 @@
 export function Flash({ msg, err }: { msg?: string; err?: string }) {
   return (
     <>
-      {err && <p className="err">{err}</p>}
-      {msg && <p className="hint"><strong>{msg}</strong></p>}
+      {err && <p className="flash bad" role="alert">{err}</p>}
+      {msg && <p className="flash ok" role="status">{msg}</p>}
     </>
   );
 }

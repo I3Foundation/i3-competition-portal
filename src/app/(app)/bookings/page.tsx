@@ -62,7 +62,7 @@ export default async function Bookings() {
                 <td>
                   <form className="inline" action={cancel}>
                     <input type="hidden" name="id" value={r.id} />
-                    <button>Cancel</button>
+                    <button className="danger sm">Cancel</button>
                   </form>
                 </td>
               </tr>

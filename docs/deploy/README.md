@@ -32,6 +32,11 @@ email part adds automatic reply capture and bounce handling.
 
    Re-run it after any change to `src/lib/schema.ts`; it is idempotent. Do not
    run `scripts/seed.ts` against production.
+
+   **If you set the database up before December 2026, re-run it once now.**
+   Email drafts added a `draft_body` field to `outreach_threads`, and the
+   database rejects fields it has not been told about, so saving a draft fails
+   until the validator is updated.
 6. Create the active season and the first admin by hand (Atlas Data Explorer or
    `mongosh` as the admin user). Sign-in is invite-only and there is no admin
    yet to invite anyone, so this one account has to be made directly. Every
@@ -61,11 +66,36 @@ email part adds automatic reply capture and bounce handling.
    production rather than falling back to a guessable default. Changing it
    signs everyone out.
 
+   Also set `CRON_SECRET` (another `openssl rand -hex 32`). `vercel.json`
+   schedules `/api/cron/reminders` once a day at 13:00 UTC to email mentor
+   session reminders, and Vercel sends this secret with each call. Without it
+   the endpoint refuses every request, so reminders simply do not go out.
+
    Sign-in links are emailed through Resend (part C). Until that is set up,
    nobody can receive one, but an admin can still use **Sign-in link** on the
    Admin page and hand the link over directly.
-2. Add the domain `portal.i3competition.com` in Vercel and publish the CNAME it
+2. **Templates.** A new production database has no email templates. Sign in
+   as admin, open **Admin → Templates** and click **Add starter templates**.
+3. Add the domain `portal.i3competition.com` in Vercel and publish the CNAME it
    gives you in the domain's DNS (Wix), host `portal`.
+
+### Optional: Google sign-in
+
+Adds "Continue with Google" to `/login`. Still invite-only: the Google address
+must belong to someone on **Admin → People**. The button stays hidden until both
+variables are set.
+
+1. console.cloud.google.com → create a project → **APIs & Services → OAuth
+   consent screen**: External, app name "I³ Portal", support email, scopes
+   `openid` and `email` only. Publish it (no Google review is needed for
+   those two scopes).
+2. **Credentials → Create credentials → OAuth client ID** → Web application.
+   Authorized redirect URI: `https://<your portal domain>/api/auth/google/callback`
+   (it must match `APP_URL` exactly; add the `vercel.app` one too if you use it).
+3. In Vercel set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`, then redeploy.
+
+School-managed Google accounts are sometimes blocked by the district from
+signing in to outside apps; those students use the emailed link instead.
 
 ## C. Email (Phase 2a)
 

@@ -2,35 +2,27 @@ import Link from 'next/link';
 import type { Document } from 'mongodb';
 import { withUser } from '@/lib/db';
 import { table } from '@/lib/authz';
-import { suppressedIds } from '@/lib/system';
+import { activeSeasonId, suppressedIds } from '@/lib/system';
 import { innerJoin, latestThread } from '@/lib/queries';
 import { needsFollowUp } from '@/lib/recruiting';
 import { daysSince, toChar } from '@/lib/tz';
 import { requireRole } from '@/lib/session';
 import { Flash } from '@/components/Flash';
+import { DataSheet, type SheetRow } from '@/components/DataSheet';
+import { Workspace } from '@/components/Workspace';
+import { BarList, Card, PageHeader, Stat, pct } from '@/components/ui';
 import {
-  importRows, logContact, markReplied, markSoftBounce, markUnsendable,
+  bulkDraft, bulkLogContact, editContact, importRows, logContact, markReplied, markSoftBounce, markUnsendable,
 } from './actions';
 
 export const dynamic = 'force-dynamic';
 
-type Queue = {
-  id: string; full_name: string | null; email: string | null; role_title: string | null;
-  school: string; status: string | null; days: number | null; soft_bounces: number;
-};
-type School = {
-  id: string; name: string; contacts: number; contacted: number;
-  replied: number; blocked: number; last: string | null;
-};
-type Contact = {
-  id: string; full_name: string | null; email: string | null; role_title: string | null;
-  notes: string | null; school: string; status: string | null; last: string | null;
-  blocked_reason: string | null; soft_bounces: number;
-};
+const STATE_ORDER = ['never contacted', 'draft', 'sent', 'no_response', 'replied', 'interested', 'declined',
+  'invalid_address', 'hard_bounce', 'unsubscribed', 'manual'];
 
 export default async function Recruiting({
   searchParams,
-}: { searchParams: Promise<{ msg?: string; err?: string; days?: string }> }) {
+}: { searchParams: Promise<{ msg?: string; err?: string; days?: string; view?: string }> }) {
   const user = await requireRole('admin');
   const sp = await searchParams;
   const days = Math.max(1, Number(sp.days ?? 7) || 7);
@@ -52,178 +44,196 @@ export default async function Recruiting({
       sups.find((x) => x.contact_id === id && x.channel === 'email' && x.blocks)?.reason ?? null;
     const cutoff = Date.now() - days * 86400e3;
 
-    // The whole point of the tool: who needs a nudge this week.
-    const queue = teachers
-      .filter((t) => needsFollowUp(t, blocked, cutoff))
-      .sort((x, y) => (x.t?.last_activity_at?.getTime() ?? -Infinity) - (y.t?.last_activity_at?.getTime() ?? -Infinity))
-      .map((t): Queue => ({
-        id: t._id, full_name: t.full_name ?? null, email: t.email ?? null, role_title: t.role_title ?? null,
-        school: t.o.name, status: t.t?.status ?? null,
-        days: t.t ? daysSince(t.t.last_activity_at) : null, soft_bounces: softBounces(t._id),
-      }));
-
-    const schools = (await table(c, 'organizations').find({ kind: 'school' }, { sort: { name: 1 } }))
-      .map((o): School => {
-        const mine = teachers.filter((t) => t.organization_id === o._id);
-        const last = Math.max(...mine.map((t) => t.t?.last_activity_at?.getTime() ?? -Infinity));
-        return {
-          id: o._id, name: o.name, contacts: mine.length,
-          contacted: mine.filter((t) => t.t).length,
-          replied: mine.filter((t) => ['replied', 'interested'].includes(t.t?.status)).length,
-          blocked: mine.filter((t) => blocked.has(t._id)).length,
-          last: Number.isFinite(last) ? toChar(new Date(last), 'Mon DD') : null,
-        };
-      });
-
-    const byName = (x: string | null, y: string | null) =>
-      x === y ? 0 : x === null ? 1 : y === null ? -1 : x.localeCompare(y, 'en', { sensitivity: 'base' });
-    const contacts = [...teachers]
-      .sort((x, y) => byName(x.o.name, y.o.name) || byName(x.full_name ?? null, y.full_name ?? null))
-      .map((t): Contact => ({
-        id: t._id, full_name: t.full_name ?? null, email: t.email ?? null, role_title: t.role_title ?? null,
-        notes: t.notes ?? null, school: t.o.name, status: t.t?.status ?? null,
+    const rows = teachers.map((t) => {
+      const reason = blocked.has(t._id) ? (blockedReason(t._id) ?? 'manual') : null;
+      const status: string | null = t.t?.status ?? null;
+      const soft = softBounces(t._id);
+      // One word for where this teacher stands: a block wins, then the thread.
+      const state = reason ?? status ?? 'never contacted';
+      const followUp = needsFollowUp(t, blocked, cutoff);
+      const replied = status === 'replied' || status === 'interested';
+      return {
+        id: t._id, name: t.full_name ?? null, email: t.email ?? null, school: t.o.name as string,
+        role_title: t.role_title ?? null, notes: t.notes ?? null, state, followUp, replied,
+        blocked: reason !== null, contacted: Boolean(t.t) && status !== 'draft', drafted: status === 'draft', soft,
         last: toChar(t.t?.last_activity_at, 'YYYY-MM-DD'),
-        blocked_reason: blockedReason(t._id), soft_bounces: softBounces(t._id),
-      }));
+        lastMs: t.t?.last_activity_at?.getTime() ?? null,
+        days: t.t ? daysSince(t.t.last_activity_at) : null,
+      };
+    });
 
-    return { queue, schools, contacts };
+    // Schools nobody has replied from, coldest (least recently touched) first.
+    const bySchool = new Map<string, { name: string; n: number; replied: number; last: number }>();
+    for (const r of rows) {
+      const s = bySchool.get(r.school) ?? { name: r.school, n: 0, replied: 0, last: -Infinity };
+      s.n++; if (r.replied) s.replied++;
+      s.last = Math.max(s.last, r.lastMs ?? -Infinity);
+      bySchool.set(r.school, s);
+    }
+    const coldest = [...bySchool.values()].filter((s) => s.replied === 0)
+      .sort((a, b) => a.last - b.last).slice(0, 5);
+
+    const templates = (await table(c, 'email_templates').find({ kind: 'teacher', season_id: await activeSeasonId(c) },
+      { sort: { name: 1 } })).map((t) => ({ id: t._id as string, name: t.name as string }));
+
+    return { rows, coldest, templates };
+  });
+
+  const rows = data.rows;
+  const total = rows.length;
+  const contacted = rows.filter((r) => r.contacted).length;
+  const replied = rows.filter((r) => r.replied).length;
+  const queue = rows.filter((r) => r.followUp).length;
+  const dead = rows.filter((r) => r.blocked).length;
+  const stateCounts = new Map<string, number>();
+  for (const r of rows) {
+    stateCounts.set(r.state, (stateCounts.get(r.state) ?? 0) + 1);
+  }
+  const breakdown = [...stateCounts.entries()]
+    .sort((a, b) => STATE_ORDER.indexOf(a[0]) - STATE_ORDER.indexOf(b[0]))
+    .map(([label, n]) => ({ label, n }));
+
+  const sheetRows: SheetRow[] = rows.map((r) => {
+    const tags = [
+      r.followUp && 'followup', !r.contacted && !r.blocked && 'never', r.drafted && 'drafted', r.replied && 'replied',
+      r.blocked && 'blocked', r.soft > 0 && 'soft',
+    ].filter(Boolean) as string[];
+    return {
+      id: r.id,
+      cells: {
+        name: r.name ?? '(no name)', email: r.email, school: r.school, role_title: r.role_title,
+        state: r.state, last: r.last, days: r.days, soft: r.soft || null, notes: r.notes,
+      },
+      links: { name: `/contacts/${r.id}` },
+      tags,
+      tone: r.blocked ? 'red' : r.replied ? 'green' : r.followUp ? 'amber' : undefined,
+      actions: r.blocked ? undefined : <RowActions id={r.id} />,
+    };
   });
 
   return (
     <>
-      <h1>Recruiting</h1>
-      <p className="hint">
-        Teachers we contact to bring schools into the competition. Replaces the
-        tracking spreadsheet. Students cannot see any of this.
-        {' '}<strong>Email</strong> sends from the portal and captures the reply;
-        {' '}<strong>Mark contacted</strong> just records mail you sent yourself.
-      </p>
+      <PageHeader title="Recruiting" right={
+        <span className="row hint">Follow up after
+          {[3, 7, 14].map((d) => (
+            <Link key={d} href={`/admin/recruiting?days=${d}&view=followup`}
+              className={`btn sm${d === days ? ' primary' : ''}`}>{d}d</Link>
+          ))}
+        </span>
+      }>
+        Teachers we contact to bring schools into the competition. Students cannot see any of this.
+        <strong> Email</strong> sends from the portal and captures the reply; <strong>Mark contacted</strong>{' '}
+        just records mail you sent yourself. Click a Title or Notes cell to edit it.
+      </PageHeader>
       <Flash msg={sp.msg} err={sp.err} />
 
-      <h2>Needs follow-up</h2>
-      <p className="hint">
-        Never contacted, or contacted more than {days} days ago with no reply.
-        Addresses marked unsendable are excluded — they can never be actioned, so
-        listing them just wastes your time.{' '}
-        <Link href="/admin/recruiting?days=3">3d</Link> · <Link href="/admin/recruiting?days=7">7d</Link> ·{' '}
-        <Link href="/admin/recruiting?days=14">14d</Link>
-      </p>
-      {data.queue.length === 0
-        ? <p className="empty">Nobody is waiting. Everyone has been contacted recently or has replied.</p>
-        : (
-          <table>
-            <thead><tr><th>Teacher</th><th>School</th><th>State</th><th>Actions</th></tr></thead>
-            <tbody>
-              {data.queue.map((q) => (
-                <tr key={q.id}>
-                  <td><a href={`/contacts/${q.id}`}>
-                        {q.full_name ?? <span className="empty">no name</span>}</a>
-                      <br /><span className="hint">{q.email}{q.role_title ? ` · ${q.role_title}` : ''}</span></td>
-                  <td>{q.school}</td>
-                  <td>{q.status === null
-                        ? <strong>never contacted</strong>
-                        : <>no reply · {q.days}d ago</>}
-                      {q.soft_bounces > 0 && (
-                        <><br /><span className="hint">
-                          {q.soft_bounces} soft bounce{q.soft_bounces > 1 ? 'es' : ''} — still reachable
-                        </span></>)}</td>
-                  <td><Actions id={q.id} /></td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
-
-      <h2>By school</h2>
-      <p className="hint">
-        A flat list of teachers cannot tell you whether a school is actually cold.
-        This can.
-      </p>
-      <table>
-        <thead><tr><th>School</th><th>Teachers</th><th>Contacted</th>
-                   <th>Replied</th><th>Can&apos;t contact</th><th>Last touch</th></tr></thead>
-        <tbody>
-          {data.schools.map((s) => (
-            <tr key={s.id} className={s.replied > 0 ? 'mine' : undefined}>
-              <td>{s.name}</td>
-              <td className="num">{s.contacts}</td>
-              <td className="num">{s.contacted}</td>
-              <td className="num">{s.replied}</td>
-              <td className="num">{s.blocked || ''}</td>
-              <td>{s.last ?? <span className="empty">never</span>}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-
-      <h2>All contacts</h2>
-      <table>
-        <thead><tr><th>Teacher</th><th>School</th><th>Replied?</th>
-                   <th>Last contacted</th><th>Notes</th><th>Actions</th></tr></thead>
-        <tbody>
-          {data.contacts.map((c) => {
-            const blocked = c.blocked_reason !== null;
-            const yes = c.status === 'replied' || c.status === 'interested';
-            return (
-              <tr key={c.id}>
-                <td><a href={`/contacts/${c.id}`}>
-                      {c.full_name ?? <span className="empty">no name</span>}</a>
-                    <br /><span className="hint">{c.email}</span></td>
-                <td>{c.school}</td>
-                <td>{blocked
-                      ? <strong>{c.blocked_reason!.replace(/_/g, ' ')}</strong>
-                      : c.status == null ? <span className="empty">—</span>
-                      : yes ? 'Yes' : 'No'}
-                    {!blocked && c.soft_bounces > 0 && (
-                      <><br /><span className="hint">{c.soft_bounces} soft</span></>)}</td>
-                <td>{c.last ?? <span className="empty">never</span>}</td>
-                <td>{c.notes ?? ''}</td>
-                <td>{!blocked && <Actions id={c.id} />}</td>
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
-
-      <h2>Import from your spreadsheet</h2>
-      <p className="hint">
-        Paste rows straight from Google Sheets (tab separated), with or without a
-        header line. Columns in order: <code>Teacher · Email · School · Reply? ·
-        Last contacted · Notes</code>. Notes are read for delivery state:
-        &quot;unable to send&quot; or &quot;bad address&quot; imports as a
-        permanent block, while &quot;mailbox full&quot; or &quot;soft
-        bounce&quot; imports as a soft bounce that stays in the queue. Emails
-        already in the registry are skipped, so re-pasting the same sheet is
-        safe.
-      </p>
-      <form action={importRows}>
-        <textarea name="tsv" rows={7} cols={90}
-          placeholder={'J. Rivera\tjrivera@example.org\tExample High School\tNo\t9/1/2026\t'} />
-        <p><button>Import</button></p>
-      </form>
+      <Workspace
+        sheet={
+          <DataSheet
+            storageKey="recruiting"
+            csvName="recruiting"
+            defaultTag={sp.view ?? null}
+            defaultSort={{ key: 'school', dir: 'asc' }}
+            columns={[
+              { key: 'name', label: 'Teacher', sub: 'email' },
+              { key: 'school', label: 'School' },
+              { key: 'state', label: 'State', kind: 'badge' },
+              { key: 'last', label: 'Last contact', kind: 'date' },
+              { key: 'days', label: 'Days', kind: 'num' },
+              { key: 'soft', label: 'Soft', kind: 'num' },
+              { key: 'role_title', label: 'Title', edit: editContact },
+              { key: 'notes', label: 'Notes', wrap: true, edit: editContact },
+            ]}
+            rows={sheetRows}
+            chips={[
+              { tag: 'followup', label: `Needs follow-up (${days}d)` },
+              { tag: 'never', label: 'Never contacted' },
+              { tag: 'drafted', label: 'Drafted' },
+              { tag: 'replied', label: 'Replied' },
+              { tag: 'soft', label: 'Soft bounced' },
+              { tag: 'blocked', label: "Can't contact" },
+            ]}
+            bulk={[
+              { label: 'Mark contacted', action: bulkLogContact },
+              ...(data.templates.length ? [{
+                label: 'Draft emails', action: bulkDraft,
+                fields: (
+                  <select name="template_id" aria-label="Template" style={{ padding: '.1rem .4rem', fontSize: '.8rem' }}>
+                    {data.templates.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+                  </select>
+                ),
+              }] : []),
+            ]}
+            empty="No teachers yet. Paste your spreadsheet into Import on the right."
+          />
+        }
+        summary={
+          <>
+            <div className="stats two">
+              <Stat label="Teachers" value={total} hint={`${contacted} contacted`} />
+              <Stat label="Reply rate" value={pct(replied, contacted)} hint={`${replied} replied`} tone="green" />
+              <Stat label="Needs follow-up" value={queue} hint={`quiet ${days}+ days or never`} tone="amber"
+                href={`/admin/recruiting?days=${days}&view=followup`} />
+              <Stat label="Can't contact" value={dead} hint="bad address or opted out" tone="red" />
+            </div>
+            <Card title="Where everyone stands"><BarList items={breakdown} total={total || 1} /></Card>
+            <Card title="Coldest schools">
+              {data.coldest.length === 0 ? <p className="empty">Every school has at least one reply.</p> : (
+                <ul className="plain">
+                  {data.coldest.map((s) => (
+                    <li key={s.name} className="row">
+                      <span>{s.name}</span><span className="spacer" />
+                      <span className="hint">{s.n} teacher{s.n === 1 ? '' : 's'} · {Number.isFinite(s.last)
+                        ? `${Math.floor((Date.now() - s.last) / 86400e3)}d ago` : 'never'}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <p className="hint" style={{ margin: '.6rem 0 0' }}><Link href="/admin/schools">All schools →</Link></p>
+            </Card>
+            <Card>
+              <details className="panel">
+                <summary>Import from your spreadsheet</summary>
+                <p className="hint">
+                  Paste rows from Google Sheets (tab separated), with or without a header. Columns:{' '}
+                  <code>Teacher · Email · School · Reply? · Last contacted · Notes</code>. &quot;Unable to
+                  send&quot; or &quot;bad address&quot; in Notes imports as a permanent block; &quot;mailbox
+                  full&quot; or &quot;soft bounce&quot; as a soft bounce that stays in the queue. Emails
+                  already here are skipped, so re-pasting is safe.
+                </p>
+                <form action={importRows}>
+                  <textarea name="tsv" rows={6} style={{ width: '100%' }}
+                    placeholder={'J. Rivera\tjrivera@example.org\tExample High School\tNo\t9/1/2026\t'} />
+                  <p style={{ margin: '.5rem 0 0' }}><button className="primary">Import</button></p>
+                </form>
+              </details>
+            </Card>
+          </>
+        }
+      />
     </>
   );
 }
 
-function Actions({ id }: { id: string }) {
+function RowActions({ id }: { id: string }) {
   return (
     <>
-      <a href={`/outreach/new?contact=${id}`} title="Compose and send from the portal">Email</a>{' '}
+      <a className="btn sm primary" href={`/outreach/new?contact=${id}`} title="Compose and send from the portal">Email</a>
       <form className="inline" action={logContact}>
         <input type="hidden" name="id" value={id} />
         <button title="You emailed them outside the portal — just record it">Mark contacted</button>
-      </form>{' '}
+      </form>
       <form className="inline" action={markReplied}>
         <input type="hidden" name="id" value={id} />
         <button title="They wrote back">Replied</button>
-      </form>{' '}
+      </form>
       <form className="inline" action={markSoftBounce}>
         <input type="hidden" name="id" value={id} />
         <button title="Temporary failure — stays in the queue">Soft bounce</button>
-      </form>{' '}
+      </form>
       <form className="inline" action={markUnsendable}>
         <input type="hidden" name="id" value={id} />
-        <button title="Address is permanently bad — removes from the queue">Can&apos;t send</button>
+        <button className="danger" title="Address is permanently bad — removes from the queue">Can&apos;t send</button>
       </form>
     </>
   );

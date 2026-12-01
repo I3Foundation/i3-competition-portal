@@ -27,7 +27,7 @@ export default async function Unsubscribe({
 
   if (done) {
     return (
-      <>
+      <div className="auth-card">
         <h1>You&apos;re unsubscribed</h1>
         <p>
           We won&apos;t email you about the I³ Competition again. Nothing further
@@ -37,13 +37,13 @@ export default async function Unsubscribe({
           This was recorded permanently — it can&apos;t be undone by us, only by
           you contacting us directly.
         </p>
-      </>
+      </div>
     );
   }
 
   if (bad) {
     return (
-      <>
+      <div className="auth-card">
         <h1>That link didn&apos;t work</h1>
         <p>
           We couldn&apos;t match this unsubscribe link. It may have been broken by
@@ -53,12 +53,12 @@ export default async function Unsubscribe({
           Reply to the email you received and ask to be removed — we&apos;ll do it
           manually.
         </p>
-      </>
+      </div>
     );
   }
 
   return (
-    <>
+    <div className="auth-card">
       <h1>Unsubscribe</h1>
       <p>
         Confirm below and the I³ Competition will stop emailing this address.
@@ -68,15 +68,15 @@ export default async function Unsubscribe({
         <p>
           <label>
             Anything you&apos;d like us to know? (optional)<br />
-            <input name="reason" size={48} />
+            <input name="reason" />
           </label>
         </p>
-        <p><button>Unsubscribe me</button></p>
+        <p><button className="primary">Unsubscribe me</button></p>
       </form>
       <p className="hint">
         We only email teachers and local business owners about taking part in a
         high school student competition. We never sell or share addresses.
       </p>
-    </>
+    </div>
   );
 }

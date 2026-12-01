@@ -2,6 +2,7 @@ import Link from 'next/link';
 import { withUser } from '@/lib/db';
 import { table } from '@/lib/authz';
 import { requireUser } from '@/lib/session';
+import { Card, PageHeader, Stat } from '@/components/ui';
 
 export const dynamic = 'force-dynamic';
 
@@ -29,37 +30,53 @@ export default async function Home() {
     };
   });
 
+  const first = user.full_name.split(/\s+/)[0];
+
   return (
     <>
-      <h1>{user.full_name}</h1>
-      <p className="hint">{stats.season ?? 'No active season'} · signed in as {user.role}
-        {user.team_name ? ` on ${user.team_name}` : ''}</p>
+      <PageHeader title={`Welcome back, ${first}`}
+        right={user.role === 'admin' ? <Link className="btn primary" href="/admin">Open admin workspace</Link> : undefined}>
+        {stats.season ? `Season ${stats.season}` : 'No active season'} · signed in as {user.role}
+        {user.team_name ? ` on ${user.team_name}` : ''}
+      </PageHeader>
 
       {user.role === 'student' && !user.team_id && (
-        <p className="err">You are not on a team for the active season. An admin needs to add you.</p>
+        <p className="flash bad">You are not on a team for the active season yet. An organiser needs to add you.</p>
       )}
 
-      <h2>At a glance</h2>
-      <table>
-        <tbody>
-          <tr><th>Businesses in registry</th><td className="num">{stats.businesses}</td>
-              <td><Link href="/businesses">open registry</Link></td></tr>
-          <tr><th>Unclaimed and available</th><td className="num">{stats.unclaimed}</td><td /></tr>
-          {user.role === 'student' && <>
-            <tr><th>Businesses your team holds</th><td className="num">{stats.ourClaims}</td><td /></tr>
-            <tr><th>Your outreach threads</th><td className="num">{stats.ourThreads}</td>
-                <td><Link href="/outreach">open outreach</Link></td></tr>
-          </>}
-          <tr><th>Open mentor slots</th><td className="num">{stats.openSlots}</td>
-              <td><Link href="/mentors">book a mentor</Link></td></tr>
-          <tr><th>Upcoming bookings you can see</th><td className="num">{stats.ourBookings}</td>
-              <td><Link href="/bookings">open bookings</Link></td></tr>
-        </tbody>
-      </table>
-      <p className="hint">
-        Every number above is filtered by the access policies in src/lib/authz.ts,
-        not by this page. Sign in as another team to confirm the outreach counts change.
-      </p>
+      <div className="stats">
+        <Stat label="Businesses in registry" value={stats.businesses} hint="open the registry" href="/businesses" />
+        <Stat label="Unclaimed and available" value={stats.unclaimed} tone="amber" href="/businesses" />
+        {user.role === 'student' && <>
+          <Stat label="Businesses your team holds" value={stats.ourClaims} tone="blue" href="/businesses" />
+          <Stat label="Your outreach threads" value={stats.ourThreads} tone="violet" href="/outreach" />
+        </>}
+        <Stat label="Open mentor slots" value={stats.openSlots} tone="green"
+          href={user.role === 'mentor' ? '/availability' : '/mentors'} />
+        <Stat label="Upcoming bookings" value={stats.ourBookings} tone="blue" href="/bookings" />
+      </div>
+
+      <div className="cards">
+        {user.role === 'student' && <>
+          <Card title="1 · Claim a business">
+            <p style={{ margin: 0 }}>Pick an unclaimed business from the <Link href="/businesses">registry</Link>. Only one team can hold it at a time.</p>
+          </Card>
+          <Card title="2 · Reach out">
+            <p style={{ margin: 0 }}>Write to the owner from a template, from the portal or your own email. Track replies in <Link href="/outreach">Outreach</Link>.</p>
+          </Card>
+          <Card title="3 · Get help">
+            <p style={{ margin: 0 }}><Link href="/mentors">Book a mentor</Link> for office hours whenever your team is stuck.</p>
+          </Card>
+        </>}
+        {user.role === 'mentor' && <>
+          <Card title="Your hours">
+            <p style={{ margin: 0 }}>Set weekly hours and publish slots on <Link href="/availability">My availability</Link>.</p>
+          </Card>
+          <Card title="Your sessions">
+            <p style={{ margin: 0 }}>See who booked you, and their topic, on <Link href="/bookings">My bookings</Link>.</p>
+          </Card>
+        </>}
+      </div>
     </>
   );
 }

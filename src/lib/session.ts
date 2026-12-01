@@ -4,9 +4,9 @@ import { cookies } from 'next/headers';
 import { redirect } from 'next/navigation';
 import { type Role, withUser } from './db';
 import { table } from './authz';
-import { SESSION_DAYS, decodeSession, encodeSession } from './session-cookie';
+import { SESSION_COOKIE, decodeSession, encodeSession, sessionCookieOptions } from './session-cookie';
 
-const COOKIE = 'i3_session';
+const COOKIE = SESSION_COOKIE;
 
 /**
  * Sessions. People sign in with a one-time emailed link (src/app/(public)/login);
@@ -20,11 +20,7 @@ export async function sessionUserId(): Promise<string | null> {
 
 /** Starts a session. Call only after proving who this is (a consumed login token). */
 export async function signIn(profileId: string) {
-  (await cookies()).set(COOKIE, encodeSession(profileId), {
-    httpOnly: true, sameSite: 'lax', path: '/',
-    secure: process.env.NODE_ENV === 'production',
-    maxAge: SESSION_DAYS * 86400,
-  });
+  (await cookies()).set(COOKIE, encodeSession(profileId), sessionCookieOptions());
 }
 
 export async function signOut() {

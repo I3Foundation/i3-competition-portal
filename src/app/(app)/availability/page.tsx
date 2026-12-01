@@ -47,7 +47,7 @@ export default async function Availability(
       <form action={setLink}>
         <input name="meeting_link" size={50} defaultValue={data.profile?.meeting_link ?? ''}
                placeholder="https://zoom.us/j/..." />{' '}
-        <button>Save</button>
+        <button className="primary">Save</button>
       </form>
 
       <h2>Weekly hours</h2>
@@ -62,7 +62,7 @@ export default async function Availability(
                 <td>
                   <form className="inline" action={removeRule}>
                     <input type="hidden" name="id" value={r.id} />
-                    <button>Remove</button>
+                    <button className="danger sm">Remove</button>
                   </form>
                 </td>
               </tr>
@@ -86,13 +86,13 @@ export default async function Availability(
                 <option value="30">30 min</option><option value="60">60 min</option>
               </select></label>
           </div>
-          <p><button>Add</button></p>
+          <p><button className="primary">Add</button></p>
         </fieldset>
       </form>
 
       <h2>Publish slots</h2>
       <p className="hint">Creates bookable slots for the next 4 weeks. Safe to run repeatedly — existing slots are untouched.</p>
-      <form action={generate}><button>Generate slots</button></form>
+      <form action={generate}><button className="primary">Generate slots</button></form>
 
       <h2>Days off</h2>
       {data.excs.length > 0 && (

@@ -15,24 +15,24 @@ export default async function Verify(
 
   if (bad || !token) {
     return (
-      <>
+      <div className="auth-card">
         <h1>That link didn&apos;t work</h1>
         <p>
           It may have expired, already been used, or been cut short by your
           email app. Sign-in links work once.
         </p>
         <p><a href="/login">Get a new link</a></p>
-      </>
+      </div>
     );
   }
 
   return (
-    <>
+    <div className="auth-card">
       <h1>Sign in to the I³ Portal</h1>
       <form action={confirm}>
         <input type="hidden" name="token" value={token} />
-        <p><button>Sign me in</button></p>
+        <p><button className="primary">Sign me in</button></p>
       </form>
-    </>
+    </div>
   );
 }

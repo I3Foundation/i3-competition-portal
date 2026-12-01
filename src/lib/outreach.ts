@@ -15,7 +15,7 @@ export type SendOutcome =
 type Reserved =
   | { kind: 'error'; err: string }
   | { kind: 'ok'; threadId: string; messageId: string; to: string;
-      token: string; replyToken: string };
+      token: string; replyToken: string; wasDraft: boolean };
 
 /**
  * Sends one outreach email and records it.
@@ -69,7 +69,7 @@ export async function sendOutreach(opts: {
           contact_id: contactId, team_id: teamId, sender_id: actorId,
           subject: opts.subject, status: 'draft',
         });
-    if (!thread) return { kind: 'error', err: 'Could not open that thread.' };
+    if (!thread || thread.contact_id !== contactId) return { kind: 'error', err: 'Could not open that thread.' };
 
     // Guarantee 3.
     const m = await table(c, 'messages').insert({
@@ -81,6 +81,7 @@ export async function sendOutreach(opts: {
     return {
       kind: 'ok', threadId: thread._id, messageId: m._id, to: ct.email,
       token: ct.unsubscribe_token, replyToken: thread.reply_token,
+      wasDraft: Boolean(opts.threadId) && thread.status === 'draft',
     };
   });
 
@@ -108,8 +109,10 @@ export async function sendOutreach(opts: {
     if (result.ok) {
       await messages.update({ _id: reserved.messageId },
         { $set: { delivery: 'delivered', provider_message_id: result.providerMessageId, error: null } });
+      // A sent draft keeps its edited subject and drops the saved body.
       await table(c, 'outreach_threads').update({ _id: reserved.threadId },
-        { $set: { status: 'sent', last_activity_at: new Date() } });
+        { $set: { status: 'sent', last_activity_at: new Date(), draft_body: null,
+                  ...(reserved.wasDraft ? { subject: opts.subject } : {}) } });
       await table(c, 'send_log').insert({ team_id: teamId, sender_id: actorId });
       await table(c, 'contact_events').insert({
         contact_id: contactId, kind: 'contacted', actor_id: actorId,

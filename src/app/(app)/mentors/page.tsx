@@ -5,6 +5,7 @@ import { innerJoin } from '@/lib/queries';
 import { toChar } from '@/lib/tz';
 import { requireUser } from '@/lib/session';
 import { Flash } from '@/components/Flash';
+import { Badge, PageHeader } from '@/components/ui';
 import { book } from './actions';
 
 export const dynamic = 'force-dynamic';
@@ -40,18 +41,23 @@ export default async function Mentors(
 
   return (
     <>
-      <h1>Mentors</h1>
-      <p className="hint">Next 4 weeks. Booking a slot reserves it for your whole team.</p>
+      <PageHeader title="Book a mentor">Next 4 weeks. Booking a slot reserves it for your whole team.</PageHeader>
       <Flash msg={msg} err={err} />
 
       {mentors.map((mt) => {
         const mine = slots.filter((s) => s.mentor_id === mt.id);
         const open = mine.filter((s) => !s.taken);
         return (
-          <section key={mt.id}>
-            <h2>{mt.full_name}</h2>
+          <section key={mt.id} className="card" style={{ marginBottom: '1rem' }}>
+            <div className="row">
+              <span className="avatar" aria-hidden>{mt.full_name.split(/\s+/).map((w) => w[0]).slice(0, 2).join('')}</span>
+              <h2 style={{ margin: 0 }}>{mt.full_name}</h2>
+              <span className="spacer" />
+              <Badge tone={open.length ? 'green' : 'slate'}>{open.length} open</Badge>
+            </div>
             <p className="hint">
-              {mt.expertise.join(' · ')}{mt.bio ? ` — ${mt.bio}` : ''}
+              {mt.expertise.map((x) => <span key={x} className="badge tone-violet" style={{ marginRight: '.3rem' }}>{x}</span>)}
+              {mt.bio ? ` ${mt.bio}` : ''}
             </p>
             {open.length === 0
               ? <p className="empty">No open slots in the next 4 weeks.</p>
@@ -66,12 +72,12 @@ export default async function Mentors(
                         <td>
                           <form className="inline" action={book} id={`f-${s.id}`}>
                             <input type="hidden" name="slot_id" value={s.id} />
-                            <input name="topic" size={34} placeholder="What do you want help with?" />
+                            <input name="topic" placeholder="What do you want help with?" style={{ width: '100%' }} />
                           </form>
                         </td>
                         <td>
                           {user.team_id
-                            ? <button form={`f-${s.id}`}>Book</button>
+                            ? <button className="primary sm" form={`f-${s.id}`}>Book</button>
                             : <span className="empty">no team</span>}
                         </td>
                       </tr>

@@ -16,14 +16,16 @@ pnpm dev            # http://localhost:3100
 
 `pnpm db:reset` rebuilds the database from scratch. Requires Docker.
 
-Sign-in is by one-time email link, invite-only: an admin adds people on the
-Admin page, and they request a link at `/login`. Locally the dev mail transport
-prints the link in the terminal running `pnpm dev`. Also locally only, `/login`
-lists every seeded account below the form — pick one and you are signed in as
-them. That picker does not exist in a production build. Two things worth trying: open the same page as two different
-students (the outreach lists differ because the access policies filter them, not
-the page), and try `/admin/recruiting` as a student (you are redirected, and the
-underlying rows are invisible to you even through the data layer).
+Sign-in is invite-only: an admin adds people on **Admin → People**, and they
+sign in with a one-time link emailed from `/login` (or with Google, once
+`GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET` are set). Locally the dev mail
+transport prints the link in the terminal running `pnpm dev`. Also locally
+only, `/login` lists every seeded account below the form — pick one and you are
+signed in as them. That picker does not exist in a production build. Two things
+worth trying: open the same page as two different students (the outreach lists
+differ because the access policies filter them, not the page), and try
+`/admin/recruiting` as a student (you are redirected, and the underlying rows
+are invisible to you even through the data layer).
 
 | Account | Role | Sees |
 |---|---|---|
@@ -33,15 +35,26 @@ underlying rows are invisible to you even through the data layer).
 | Priya Nair, Luis Ortega, Grace Lim | student | Lincoln Labs |
 | Devon Hayes, Sofia Marin | student | Eastview Collective |
 
-## The UI is deliberately unstyled
+## Look and feel
 
-Grayscale, browser-default controls, no design system. It is meant to be
-reviewed for behaviour, not appearance. Visual design comes after the flows are
-agreed.
+Plain CSS, no framework: design tokens (colours, radius, type) at the top of
+`src/app/globals.css`, with a dark theme that follows the OS or the header
+toggle. Shared pieces live in `src/components/ui.tsx` (badges, stat tiles,
+bar charts, cards). Status colours come from one table in `src/lib/sheet.ts`,
+so "replied" is the same green everywhere.
+
+The admin area is a tabbed workspace: each tab is a spreadsheet
+(`src/components/DataSheet.tsx`) with a summary panel on the right. The sheet
+sorts, searches, filters by chip, exports CSV, remembers your view, edits some
+cells in place, and runs bulk actions on ticked rows. It is presentation only:
+rows arrive already filtered by the access policies.
 
 ## What works now
 
-**Recruiting** (`/admin/recruiting`, admins only) — teachers at schools, replacing the
+**Admin workspace** (`/admin`, admins only) — tabs for Overview, Recruiting,
+Email, Templates, Schools, Teams, People, Businesses, Outreach and Mentors.
+
+**Recruiting** (`/admin/recruiting`) — teachers at schools, replacing the
 tracking spreadsheet. A follow-up queue of who to nudge (never contacted, or gone
 quiet past N days), excluding addresses that genuinely cannot be reached. A
 per-school rollup so you can see which schools are cold rather than just which
@@ -69,8 +82,15 @@ detection; log contacts and replies; status tracking per thread.
 slots, block individual dates, and store their own meeting link; teams browse
 mentors and book; either side can cancel, which reopens the slot.
 
-**Admin** — per-team coverage (claims, threads, replies, sessions), outreach
-status breakdown, roster, add teams, assign students.
+**Templates and drafts** — prefilled emails per audience (teachers, business
+owners) with `{{first_name}}`, `{{org_name}}`, `{{sender_name}}`; a starter set
+is one click away on the Templates tab. Any email can be saved as a draft.
+Organisers tick teachers on Recruiting and choose **Draft emails** to get one
+personalised draft each, then review and send them from the Email tab.
+
+**Booking emails** — a confirmation to the team and the mentor when a slot is
+booked, a notice when it is cancelled, and a reminder the day before (Vercel
+Cron calls `/api/cron/reminders` daily). Each goes out at most once.
 
 **Email** (Phase 2a) — compose from an editable template, then pick how it goes
 out:
@@ -96,8 +116,8 @@ to go live.
 
 ## Not built yet
 
-AI reply triage (2b), confirmation and reminder emails for mentor bookings,
-Google sign-in, multi-step follow-up sequences. `docs/SCOPE.md` has the phasing.
+AI reply triage (2b), multi-step follow-up sequences, server-side paging for
+the sheets (not needed at a few hundred rows). `docs/SCOPE.md` has the phasing.
 
 ## Tests
 
@@ -120,8 +140,8 @@ src/app/
   (app)/                signed in; layout.tsx is the header + nav (src/lib/nav.ts)
     page.tsx            home
     businesses/ outreach/ contacts/ mentors/ bookings/ availability/
-    admin/              admin only: /admin, /admin/recruiting
-  api/                  webhooks and one-click unsubscribe
+    admin/              admin only; layout.tsx is the tab bar, one folder per tab
+  api/                  webhooks, one-click unsubscribe, Google sign-in, reminder cron
 ```
 
 Each route folder has `page.tsx` (reads and renders) and, if it has forms,

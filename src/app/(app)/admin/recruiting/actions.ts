@@ -4,6 +4,7 @@ import { table } from '@/lib/authz';
 import { activeSeasonId } from '@/lib/system';
 import { requireRole } from '@/lib/session';
 import { flash } from '@/lib/flash';
+import { draftFromTemplate } from '@/lib/drafts';
 
 const PAGE = '/admin/recruiting';
 
@@ -20,7 +21,9 @@ async function logEvent(contactId: string, kind: string, userId: string, detail:
 async function upsertThread(contactId: string, status: string, userId: string, subject: string) {
   await withUser(userId, async (c) => {
     const threads = table(c, 'outreach_threads');
-    const latest = await threads.findOne({ contact_id: contactId }, { sort: { last_activity_at: -1 } });
+    // Drafts are unsent mail; marking contacted must not turn one into a send.
+    const latest = await threads.findOne(
+      { contact_id: contactId, status: { $ne: 'draft' } }, { sort: { last_activity_at: -1 } });
     if (latest) {
       await threads.update({ _id: latest._id }, { $set: { status, last_activity_at: new Date() } });
     } else {
@@ -29,12 +32,60 @@ async function upsertThread(contactId: string, status: string, userId: string, s
   });
 }
 
+/** Records an invitation sent outside the portal. */
+async function recordContacted(id: string, userId: string) {
+  await upsertThread(id, 'sent', userId, 'I3 Competition invitation');
+  await logEvent(id, 'contacted', userId);
+}
+
 export async function logContact(formData: FormData) {
   const u = await requireRole('admin');
-  const id = String(formData.get('id'));
-  await upsertThread(id, 'sent', u.id, 'I3 Competition invitation');
-  await logEvent(id, 'contacted', u.id);
+  await recordContacted(String(formData.get('id')), u.id);
   flash(PAGE, 'msg', 'Marked as contacted today.');
+}
+
+/** "Mark contacted" for every row ticked in the sheet. */
+export async function bulkLogContact(formData: FormData) {
+  const u = await requireRole('admin');
+  const ids = [...new Set(formData.getAll('id').map(String))].filter(Boolean);
+  if (!ids.length) flash(PAGE, 'err', 'Select at least one teacher.');
+  for (const id of ids) await recordContacted(id, u.id);
+  flash(PAGE, 'msg', `Marked ${ids.length} teacher${ids.length === 1 ? '' : 's'} as contacted today.`);
+}
+
+/**
+ * A personalised draft from a template for every ticked teacher. Nothing is
+ * sent: the drafts wait on the Email tab for review.
+ */
+export async function bulkDraft(formData: FormData) {
+  const u = await requireRole('admin');
+  const ids = [...new Set(formData.getAll('id').map(String))].filter(Boolean);
+  if (!ids.length) flash(PAGE, 'err', 'Select at least one teacher.');
+  const result = await draftFromTemplate({
+    actorId: u.id, actorName: u.full_name, teamId: null,
+    templateId: String(formData.get('template_id') ?? ''), contactIds: ids,
+  });
+  if ('error' in result) flash(PAGE, 'err', result.error);
+  flash('/admin/email', 'msg', `Drafted ${result.created} email${result.created === 1 ? '' : 's'}`
+    + (result.skipped ? ` (${result.skipped} skipped: no address, opted out, or already drafted)` : '')
+    + '. Review and send them below.');
+}
+
+/** Columns an admin may edit in place on the Recruiting sheet. */
+const CONTACT_FIELDS = ['role_title', 'notes'] as const;
+
+/** Inline edit of one cell. Blank clears it. Logged to the contact's timeline. */
+export async function editContact(formData: FormData) {
+  const u = await requireRole('admin');
+  const id = String(formData.get('id'));
+  const field = String(formData.get('field'));
+  if (!(CONTACT_FIELDS as readonly string[]).includes(field)) flash(PAGE, 'err', 'That column cannot be edited.');
+  const value = String(formData.get('value') ?? '').trim().slice(0, 2000) || null;
+  const changed = await withUser(u.id, (c) =>
+    table(c, 'contacts').update({ _id: id, kind: 'teacher' }, { $set: { [field]: value } }));
+  if (!changed.length) flash(PAGE, 'err', 'That teacher no longer exists.');
+  await logEvent(id, 'edited', u.id, { field });
+  flash(PAGE, 'msg', 'Saved.');
 }
 
 export async function markReplied(formData: FormData) {
