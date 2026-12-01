@@ -1,5 +1,5 @@
 import Link from 'next/link';
-import { notFound } from 'next/navigation';
+import { notFound, redirect } from 'next/navigation';
 import type { Document } from 'mongodb';
 import { withUser } from '@/lib/db';
 import { table } from '@/lib/authz';
@@ -9,6 +9,7 @@ import { toChar } from '@/lib/tz';
 import { requireUser } from '@/lib/session';
 import { transportName, replyToFor } from '@/lib/mail';
 import { Flash, SuppressedNotice } from '@/components/Flash';
+import { Card, PageHeader, StatusBadge } from '@/components/ui';
 import { followUp, logReplyManually, setStatus } from './actions';
 
 export const dynamic = 'force-dynamic';
@@ -62,104 +63,113 @@ export default async function ThreadPage({
   });
   if (!data) notFound();
   const { t, m } = data;
+  // A draft is edited on the compose page, not here.
+  if (t.status === 'draft') redirect(`/outreach/new?draft=${t.id}`);
+  const external = m.some((x) => x.delivery === 'external');
+  const back = user.role === 'admin' && !t.team_name ? '/admin/email' : '/outreach';
 
   return (
     <>
-      <h1>{t.subject}</h1>
-      <p className="hint">
+      <PageHeader title={<>{t.subject} <StatusBadge status={t.status} /></>}
+        right={<Link className="btn" href={back}>← Back</Link>}>
         {t.business_name} · {t.business_email ?? 'no email'} · {t.sender}
         {t.team_name ? ` (${t.team_name})` : ' (recruiting)'}
         {' · '}<a href={`/contacts/${t.contact_id}`}>contact timeline</a>
-      </p>
+      </PageHeader>
       <Flash msg={msg} err={err} />
-      {m.some((x) => x.delivery === 'external')
-        ? (
-          <p className="err">
-            This thread includes mail sent from a personal account. Those replies
-            go to that inbox, <strong>not here</strong> — record them below so the
-            team can see them. Anything sent from the portal still lands
-            automatically.
-          </p>
-        )
-        : (
-          <p className="hint">
-            Replies come back to <code>{replyToFor(t.reply_token)}</code> and are
-            attached automatically.
-          </p>
-        )}
 
-      <form action={setStatus}>
-        <input type="hidden" name="thread_id" value={t.id} />
-        <label>Status{' '}
-          <select name="status" defaultValue={t.status}>
-            {STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
-          </select>
-        </label>{' '}
-        <button>Update</button>
-      </form>
+      <div className="workspace">
+        <div className="stack">
+          <Card title={`Messages (${m.length})`}>
+            {m.length === 0 ? <p className="empty">Nothing recorded yet.</p> : (
+              <ol className="timeline">
+                {m.map((x) => (
+                  <li key={x.id} className={x.direction === 'inbound' ? 'tone-green' : 'tone-primary'}>
+                    <div className="row">
+                      <strong>
+                        {x.direction === 'inbound'
+                          ? 'Reply'
+                          : x.delivery === 'external' ? 'Sent from own email' : 'Sent'}
+                      </strong>
+                      {x.direction === 'outbound' && x.delivery && !['delivered', 'external'].includes(x.delivery)
+                        && <StatusBadge status={x.delivery} tone={x.delivery === 'queued' ? 'amber' : 'red'} />}
+                      <span className="hint">{x.sent_at} · {x.from_email} → {x.to_email}</span>
+                    </div>
+                    {x.error && <p className="flash bad" style={{ margin: '.4rem 0' }}>{x.error}</p>}
+                    <div className="message-body">{x.body_text}</div>
+                  </li>
+                ))}
+              </ol>
+            )}
+          </Card>
 
-      <h2>Messages</h2>
-      {m.length === 0 ? <p className="empty">Nothing recorded yet.</p> : (
-        <ul className="plain">
-          {m.map((x) => (
-            <li key={x.id}>
-              <strong>
-                {x.direction === 'inbound'
-                  ? '← reply'
-                  : x.delivery === 'external' ? '→ sent from own email' : '→ sent'}
-              </strong>
-              {' '}<span className="hint">
-                {x.sent_at} · {x.from_email} → {x.to_email}
-                {x.direction === 'outbound' && x.delivery
-                  && !['delivered', 'external'].includes(x.delivery)
-                  && ` · ${x.delivery}`}
-              </span>
-              {x.error && <><br /><span className="err">{x.error}</span></>}
-              <br />{x.body_text}
-            </li>
-          ))}
-        </ul>
-      )}
+          {t.suppressed
+            ? <SuppressedNotice />
+            : (
+              <form action={followUp}>
+                <fieldset>
+                  <legend>Send a follow-up</legend>
+                  <p className="hint" style={{ marginTop: 0 }}>
+                    Goes out on this same thread, so their reply lands here. Most replies come from a follow-up,
+                    not the first email.
+                    {transportName() === 'dev' && ' Test mode: nothing will actually be emailed.'}
+                  </p>
+                  <input type="hidden" name="thread_id" value={t.id} />
+                  <input type="hidden" name="contact_id" value={t.contact_id} />
+                  <div className="stack">
+                    <label>Subject<input name="subject" required defaultValue={`Re: ${t.subject}`} /></label>
+                    <label>Message<textarea name="body" rows={8} required
+                      placeholder="Just following up in case this got buried..." /></label>
+                    <div><button className="primary">Send follow-up</button></div>
+                  </div>
+                </fieldset>
+              </form>
+            )}
 
-      <h2>Send a follow-up</h2>
-      <p className="hint">
-        Goes out on this same thread, so their reply lands here rather than
-        starting a new conversation. Most replies come from a follow-up, not the
-        first email.
-        {transportName() === 'dev'
-          && ' Dev transport is active — nothing will actually be emailed.'}
-      </p>
-      {t.suppressed
-        ? <SuppressedNotice />
-        : (
-          <form action={followUp}>
-            <input type="hidden" name="thread_id" value={t.id} />
-            <input type="hidden" name="contact_id" value={t.contact_id} />
-            <p><label>Subject<br />
-              <input name="subject" size={70} required defaultValue={`Re: ${t.subject}`} /></label></p>
-            <p><textarea name="body" rows={8} cols={80} required
-              placeholder="Just following up in case this got buried..." /></p>
-            <p><button>Send follow-up</button></p>
+          {external && (
+            <form action={logReplyManually}>
+              <fieldset>
+                <legend>Log a reply you received yourself</legend>
+                <p className="hint" style={{ marginTop: 0 }}>
+                  Only needed for mail sent from a personal account. Portal sends capture replies on their own.
+                </p>
+                <input type="hidden" name="thread_id" value={t.id} />
+                <div className="stack">
+                  <textarea name="body" rows={5} placeholder="Paste what they wrote back" />
+                  <div><button>Save reply</button></div>
+                </div>
+              </fieldset>
+            </form>
+          )}
+        </div>
+
+        <aside>
+          <form action={setStatus}>
+            <fieldset>
+              <legend>Status</legend>
+              <input type="hidden" name="thread_id" value={t.id} />
+              <div className="field-row">
+                <select name="status" defaultValue={t.status}>
+                  {STATUSES.map((s) => <option key={s} value={s}>{s.replace(/_/g, ' ')}</option>)}
+                </select>
+                <button>Update</button>
+              </div>
+            </fieldset>
           </form>
-        )}
-
-      {m.some((x) => x.delivery === 'external') && (
-        <>
-          <h2>Log a reply you received yourself</h2>
-          <p className="hint">
-            Only needed for mail sent from a personal account — portal sends
-            capture replies on their own.
-          </p>
-          <form action={logReplyManually}>
-            <input type="hidden" name="thread_id" value={t.id} />
-            <p><textarea name="body" rows={5} cols={70}
-              placeholder="Paste what they wrote back" /></p>
-            <p><button>Save reply</button></p>
-          </form>
-        </>
-      )}
-
-      <p><Link href="/outreach">← All outreach</Link></p>
+          <Card title="Replies">
+            {external ? (
+              <p style={{ margin: 0 }}>
+                This thread includes mail sent from a personal account. Those replies go to that inbox,{' '}
+                <strong>not here</strong>, so record them on the left. Portal sends still land automatically.
+              </p>
+            ) : (
+              <p style={{ margin: 0 }}>
+                Replies come back to <code>{replyToFor(t.reply_token)}</code> and attach themselves here.
+              </p>
+            )}
+          </Card>
+        </aside>
+      </div>
     </>
   );
 }

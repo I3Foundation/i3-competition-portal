@@ -8,6 +8,7 @@ import { similarity } from '@/lib/similarity';
 import { toChar } from '@/lib/tz';
 import { requireUser } from '@/lib/session';
 import { Flash } from '@/components/Flash';
+import { Badge, PageHeader, Stat } from '@/components/ui';
 import { addBusiness, claim, release } from './actions';
 
 export const dynamic = 'force-dynamic';
@@ -67,14 +68,16 @@ export default async function Businesses(
 
   return (
     <>
-      <h1>Business registry</h1>
-      <p className="hint">
-        Shared across every team this season. Claim a business before you contact
-        it — one team at a time, enforced by the database, so two teams cannot
-        both claim the same shop even by clicking at the same instant.
-      </p>
+      <PageHeader title="Business registry" right={<a className="btn" href="#add">Add a business</a>}>
+        Shared across every team this season. Claim a business before you contact it. Only one team can hold
+        it at a time, even if two click at the same instant.
+      </PageHeader>
       <Flash msg={msg} err={err} />
-      <p className="hint">{rows.length} businesses · {unclaimed} unclaimed</p>
+      <div className="stats">
+        <Stat label="Businesses" value={rows.length} />
+        <Stat label="Unclaimed" value={unclaimed} tone="green" />
+        {user.team_id && <Stat label="Held by your team" value={rows.filter((r) => r.claim_team_id === user.team_id).length} tone="blue" />}
+      </div>
 
       <table>
         <thead>
@@ -102,20 +105,21 @@ export default async function Businesses(
                 <td>{r.category ?? <span className="empty">—</span>}</td>
                 <td>
                   {r.claim_team_name
-                    ? <>{r.claim_team_name}{r.claimed_on && <><br /><span className="hint">since {r.claimed_on}</span></>}</>
-                    : <span className="empty">unclaimed</span>}
+                    ? <><Badge tone={mine ? 'primary' : 'blue'}>{mine ? 'your team' : r.claim_team_name}</Badge>
+                        {r.claimed_on && <><br /><span className="hint">since {r.claimed_on}</span></>}</>
+                    : <Badge tone="green">available</Badge>}
                 </td>
                 <td>
                   {!r.claim_team_id && user.team_id && (
                     <form className="inline" action={claim}>
                       <input type="hidden" name="id" value={r.id} />
-                      <button>Claim</button>
+                      <button className="primary sm">Claim</button>
                     </form>
                   )}
                   {(mine || user.role === 'admin') && r.claim_team_id && (
                     <form className="inline" action={release}>
                       <input type="hidden" name="id" value={r.id} />
-                      <button>Release</button>
+                      <button className="sm">Release</button>
                     </form>
                   )}
                   {mine && r.contact_id && (r.thread_id
@@ -128,7 +132,7 @@ export default async function Businesses(
         </tbody>
       </table>
 
-      <h2>Add a business</h2>
+      <h2 id="add">Add a business</h2>
       <p className="hint">
         Duplicate email addresses are rejected outright. Similar names are only
         flagged, since two real businesses can legitimately share one.
@@ -144,7 +148,7 @@ export default async function Businesses(
             <label>Category<br /><input name="category" /></label>
             <label>Address<br /><input name="address" /></label>
           </div>
-          <p><button>Add to registry</button></p>
+          <p style={{ marginBottom: 0 }}><button className="primary">Add to registry</button></p>
         </fieldset>
       </form>
     </>

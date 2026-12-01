@@ -94,7 +94,7 @@ export default async function Admin(
               { key: 'claims', label: 'Claims', kind: 'num' },
               { key: 'threads', label: 'Threads', kind: 'num' },
               { key: 'replies', label: 'Replies', kind: 'num' },
-              { key: 'rate', label: 'Reply rate', kind: 'num' },
+              { key: 'rate', label: 'Reply rate %', kind: 'num' },
               { key: 'bookings', label: 'Mentor sessions', kind: 'num' },
             ]}
             rows={data.teams.map((t) => ({
