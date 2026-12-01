@@ -53,3 +53,12 @@ export function decodeSession(raw: string | undefined, nowMs = Date.now()): stri
 export function devLoginEnabled(): boolean {
   return process.env.NODE_ENV !== 'production';
 }
+
+export const SESSION_COOKIE = 'i3_session';
+
+/** One definition of the session cookie, for both server actions and route handlers. */
+export const sessionCookieOptions = () => ({
+  httpOnly: true, sameSite: 'lax' as const, path: '/',
+  secure: process.env.NODE_ENV === 'production',
+  maxAge: SESSION_DAYS * 86400,
+});

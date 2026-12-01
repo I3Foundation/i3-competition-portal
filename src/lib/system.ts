@@ -264,3 +264,60 @@ export async function consumeLoginToken(c: Ctx, token: string): Promise<string |
     s(c));
   return (row?.profile_id as string) ?? null;
 }
+
+// ------------------------------------------------------------ booking mail
+
+/** Everything a booking email needs: who, when, and where to meet. */
+export type BookingMail = {
+  mentorName: string; mentorEmail: string; teamName: string; topic: string | null;
+  startsAt: Date; timezone: string; meetingLink: string | null; teamEmails: string[];
+};
+
+/**
+ * The people on both sides of a booking. Bypasses policy because a student
+ * booking a mentor may not read the mentor's profile row in full, and the
+ * reminder job runs with no user at all.
+ */
+export async function bookingMail(c: Ctx, bookingId: string): Promise<BookingMail | null> {
+  const db = c.db;
+  const b = await db.collection('bookings').findOne({ _id: bookingId as never }, s(c));
+  if (!b) return null;
+  const slot = await db.collection('slots').findOne({ _id: b.slot_id }, s(c));
+  if (!slot) return null;
+  const [mentor, mp, team, members] = await Promise.all([
+    db.collection('profiles').findOne({ _id: slot.mentor_id }, s(c)),
+    db.collection('mentor_profiles').findOne({ _id: slot.mentor_id }, s(c)),
+    db.collection('teams').findOne({ _id: b.team_id }, s(c)),
+    db.collection('team_members').find({ team_id: b.team_id }, s(c)).toArray(),
+  ]);
+  if (!mentor || !team) return null;
+  const people = await db.collection('profiles')
+    .find({ _id: { $in: members.map((m) => m.profile_id) } }, s(c)).toArray();
+  const teamEmails = [...new Set([...people.map((p) => p.email as string), team.team_email].filter(Boolean))];
+  return {
+    mentorName: mentor.full_name, mentorEmail: mentor.email, teamName: team.name, topic: b.topic ?? null,
+    startsAt: slot.starts_at, timezone: mp?.timezone ?? 'America/New_York',
+    meetingLink: slot.meeting_link ?? mp?.meeting_link ?? null, teamEmails,
+  };
+}
+
+/**
+ * Records that `kind` was sent for a booking. The unique (booking_id, kind)
+ * index throws a duplicate-key error if it already was, which makes each email
+ * go out at most once even when two reminder runs overlap. The caller catches
+ * that OUTSIDE the transaction: swallowing it inside would leave an aborted
+ * transaction that the driver retries as "transient" for two minutes.
+ */
+export async function claimNotification(c: Ctx, bookingId: string, kind: string): Promise<void> {
+  await insertBypassingPolicy(c, 'notifications', { booking_id: bookingId, kind });
+}
+
+/** Live bookings whose session starts between `from` and `to`. */
+export async function bookingsStartingBetween(c: Ctx, from: Date, to: Date): Promise<string[]> {
+  const slots = await c.db.collection('slots')
+    .find({ starts_at: { $gte: from, $lt: to }, status: 'booked' }, { ...s(c), projection: { _id: 1 } }).toArray();
+  const bookings = await c.db.collection('bookings')
+    .find({ slot_id: { $in: slots.map((x) => x._id) }, cancelled_at: null }, { ...s(c), projection: { _id: 1 } })
+    .toArray();
+  return bookings.map((b) => String(b._id));
+}
