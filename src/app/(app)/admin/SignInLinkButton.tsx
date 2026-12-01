@@ -10,14 +10,15 @@ export function SignInLinkButton({ profileId, hours }: { profileId: string; hour
       <input type="hidden" name="profile_id" value={profileId} />
       <button disabled={pending}>Sign-in link</button>
       {state && 'link' in state && (
-        <>
-          <br />
-          <input readOnly size={48} value={state.link} onFocus={(e) => e.currentTarget.select()} />
-          <br />
+        <div className="stack" style={{ marginTop: '.4rem' }}>
+          <div className="field-row">
+            <input readOnly size={40} value={state.link} onFocus={(e) => e.currentTarget.select()} />
+            <button type="button" className="sm" onClick={() => navigator.clipboard?.writeText(state.link)}>Copy</button>
+          </div>
           <span className="hint">Works once, for {hours} hours. Send it to them directly.</span>
-        </>
+        </div>
       )}
-      {state && 'error' in state && <><br /><span className="err">{state.error}</span></>}
+      {state && 'error' in state && <div className="flash bad" style={{ marginTop: '.4rem' }}>{state.error}</div>}
     </form>
   );
 }

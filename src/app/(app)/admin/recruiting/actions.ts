@@ -29,12 +29,42 @@ async function upsertThread(contactId: string, status: string, userId: string, s
   });
 }
 
+/** Records an invitation sent outside the portal. */
+async function recordContacted(id: string, userId: string) {
+  await upsertThread(id, 'sent', userId, 'I3 Competition invitation');
+  await logEvent(id, 'contacted', userId);
+}
+
 export async function logContact(formData: FormData) {
   const u = await requireRole('admin');
-  const id = String(formData.get('id'));
-  await upsertThread(id, 'sent', u.id, 'I3 Competition invitation');
-  await logEvent(id, 'contacted', u.id);
+  await recordContacted(String(formData.get('id')), u.id);
   flash(PAGE, 'msg', 'Marked as contacted today.');
+}
+
+/** "Mark contacted" for every row ticked in the sheet. */
+export async function bulkLogContact(formData: FormData) {
+  const u = await requireRole('admin');
+  const ids = [...new Set(formData.getAll('id').map(String))].filter(Boolean);
+  if (!ids.length) flash(PAGE, 'err', 'Select at least one teacher.');
+  for (const id of ids) await recordContacted(id, u.id);
+  flash(PAGE, 'msg', `Marked ${ids.length} teacher${ids.length === 1 ? '' : 's'} as contacted today.`);
+}
+
+/** Columns an admin may edit in place on the Recruiting sheet. */
+const CONTACT_FIELDS = ['role_title', 'notes'] as const;
+
+/** Inline edit of one cell. Blank clears it. Logged to the contact's timeline. */
+export async function editContact(formData: FormData) {
+  const u = await requireRole('admin');
+  const id = String(formData.get('id'));
+  const field = String(formData.get('field'));
+  if (!(CONTACT_FIELDS as readonly string[]).includes(field)) flash(PAGE, 'err', 'That column cannot be edited.');
+  const value = String(formData.get('value') ?? '').trim().slice(0, 2000) || null;
+  const changed = await withUser(u.id, (c) =>
+    table(c, 'contacts').update({ _id: id, kind: 'teacher' }, { $set: { [field]: value } }));
+  if (!changed.length) flash(PAGE, 'err', 'That teacher no longer exists.');
+  await logEvent(id, 'edited', u.id, { field });
+  flash(PAGE, 'msg', 'Saved.');
 }
 
 export async function markReplied(formData: FormData) {
